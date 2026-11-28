@@ -2183,7 +2183,8 @@ function render(time) { // render board
       		const ashare = p.sent + o.sent > 0 ? p.sent / (p.sent + o.sent) : 0.5; // attack share
       		const score = 0.7 * result + 0.15 * tshare + 0.15 * ashare;
       		const expect = 1 / (1 + Math.pow(10, (o.rate - rating) / 400));
-      		sum += score - expect;
+      		const d = score - expect;
+		sum += result == 1 ? Math.max(d, 0) : result == 0 ? Math.min(d, 0) : d;
       	}
       	const k = 40 + 80 * Math.exp(-ratedGames / 12); // big swings while placing, steadier later
       	const old = rating;
