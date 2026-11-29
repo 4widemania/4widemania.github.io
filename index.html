@@ -74,6 +74,64 @@
       	}
       	return play();
       }
+	  function wsola(buf, f) { // time-stretch by factor f (overlap-add with waveform matching) so playing it f times faster keeps the original length
+		const sr = buf.sampleRate, nc = buf.numberOfChannels, L = buf.length;
+		const win = Math.round(sr * 0.03 / 2) * 2, Hs = win / 2, Ha = Hs / f, tol = Math.round(sr * 0.006);
+		const data = [];
+		for (let c = 0; c < nc; c++) data.push(buf.getChannelData(c));
+		if (L < win * 2) return buf;
+		const outL = Math.ceil(L * f);
+		const out = data.map(() => new Float32Array(outL + win));
+		const norm = new Float32Array(outL + win);
+		const hann = new Float32Array(win);
+		for (let i = 0; i < win; i++) hann[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / win);
+		const m = data[0];
+		let prev = 0;
+		for (let k = 0; k * Hs < outL; k++) {
+			const o = k * Hs;
+			let pos = 0;
+			if (k > 0) {
+				const target = Math.round(k * Ha);
+				const nat = prev + Hs;
+				pos = Math.min(Math.max(0, target), L - win);
+				if (nat + win <= L) {
+					let best = -Infinity;
+					for (let d = -tol; d <= tol; d++) {
+						const cand = target + d;
+						if (cand < 0 || cand + win > L) continue;
+						let sc = 0;
+						for (let i = 0; i < win; i += 4) sc += m[nat + i] * m[cand + i];
+						if (sc > best) {best = sc; pos = cand;}
+					}
+				}
+			}
+			for (let i = 0; i < win; i++) {
+				const si = pos + i;
+				if (si >= L) break;
+				const w = hann[i];
+				for (let c = 0; c < nc; c++) out[c][o + i] += data[c][si] * w;
+				norm[o + i] += w;
+			}
+			prev = pos;
+		}
+		const res = ctx2.createBuffer(nc, outL, sr);
+		for (let c = 0; c < nc; c++) {
+			const r = res.getChannelData(c);
+			for (let i = 0; i < outL; i++) r[i] = norm[i] > 1e-3 ? out[c][i] / norm[i] : 0;
+		}
+		return res;
+	}
+	function b2bPrep(semi) { // pitch-shifted copy of the b2b sound with its original length, made once and cached
+		const key = "Ab2b" + semi;
+		if (!sounds[key] && sounds.Ab2b) sounds[key] = semi == 0 ? sounds.Ab2b : wsola(sounds.Ab2b, 2 ** (semi / 12));
+		return key;
+	}
+	function b2bSound(n, vol) { // play the b2b sound: +1 semitone per b2b above 1, same duration at every pitch
+		const semi = Math.max(0, n - 1);
+		const key = b2bPrep(semi);
+		sound(key, 2 ** (semi / 12), ctx2.currentTime, vol);
+		setTimeout(() => {for (let k = 1; k <= 3; k++) b2bPrep(semi + k);}, 0); // get the next few ready ahead of time
+	}
 	  let musicSource = null;
 		let musicPending = false;
 		function startMusic() {
@@ -116,6 +174,7 @@
 			load("A15linesSpin", "4_15LINES_SPIN.mp3"),
 			load("A24linesSpin", "4_24LINES_SPIN.mp3"),
 			load("Aplace", "4_place.wav"),
+			load("Ab2b", "4_b2b.mp3"),
 			load("Acombo", "4_combo.wav"),
 			load("Aclear", "4_clear.mp3"),
 			load("Awin", "4_win.mp3"),
@@ -137,6 +196,7 @@
 				combo: 0,
 				pcsave: false,
 				surge: 0,
+				b2b: 0,
 				sent: 0,
 				grace: 0,
 				last: 0,
@@ -155,7 +215,7 @@
 				by: 0,
 				shake: 0,
 				rot: 0, rotv: 0, rotDir: 1, rotAng: 0, rotAt: 0, dispIn: 0, dispRed: 0, inAt: 0,
-				hud: {t: [0, 0, 0], d: [0, 0, 0], at: [0, 0, 0]}, qAt: 0, holdAt: 0, holdA: 1, spawnAt: 0,
+				hud: {t: [0, 0, 0, 0], d: [0, 0, 0, 0], at: [0, 0, 0, 0]}, qAt: 0, holdAt: 0, holdA: 1, spawnAt: 0,
 				vc: null, vx: 0, vy: 0, lc: [], lcAt: 0, trail: null, fl: [], fade: 1, fdt: 0.016,
 				planShaken: false, lateRolled: false,
 				fx: [],
@@ -340,7 +400,7 @@ function send(g, n) { // route garbage to the other boards
 			rs.push({type: "randomize"});
 		}
 	}
-	rs.push({type: "width"}, {type: "height"}, {type: "spin"}, ...(setup.w == 4 ? [{type: "assist"}, {type: "trainer"}] : []), {type: "boards"}, {type: "anim"}, {type: "pieces"}, {type: "controls"}, {type: "start"});
+	rs.push({type: "width"}, {type: "height"}, {type: "spin"}, ...(setup.w == 4 ? [{type: "assist"}, {type: "trainer"}] : []), {type: "boards"}, {type: "pieces"}, {type: "controls"}, {type: "start"});
 	return rs;
 }
       function immobile(g, matrix=g.curr.matrix, x=g.curr.x, y=g.curr.y) { // immobile check
@@ -351,7 +411,8 @@ function send(g, n) { // route garbage to the other boards
       	// T uses the three-of-four corner test. Every other piece counts as a spin when
       	// its rotation leaves it immobile. The optional loose mode broadens non-T spins
       	// to any rotated placement touching the stack.
-      	if (name != "T") return setup.spinall ? touching(g, matrix, x, y) : immobile(g, matrix, x, y);
+	if (setup.spinall) return touching(g, matrix, x, y)
+      	if (name != "T") return immobile(g, matrix, x, y);
       	const last = matrix.length - 1;
       	const corners = [[0, 0], [last, 0], [0, last], [last, last]];
       	let occupied = 0;
@@ -445,6 +506,10 @@ function send(g, n) { // route garbage to the other boards
       	const lines = c;
       	burst(g, gone, lines);
       	g.combo += 1;
+      	if (spin) { // back-to-back: a spin clear raises it, a non-spin clear resets it
+      		g.b2b += 1;
+      		b2bSound(g.b2b, g.vol); // +1 semitone per B2B above 1
+      	} else g.b2b = 0;
       	c = power(lines, g.combo, spin);
       	const perfect = g.board.every(r => r.every(cell => cell == null));
       	g.pcsave = perfect;
@@ -821,13 +886,13 @@ function place(g) { // place down piece
       		if (v) drawc(g, {name: name, sx: x * 20, sy: y * 20, rot: 0}, x + ox, top + y, left, ytop, cs);
       	}));
       }
-      function arrow(x, y, s, color) { // draw arrows for queues
+      function arrow(x, y, s, color, up=false) { // draw arrows for queues
       	ctx.fillStyle = color;
-      	ctx.fillRect(x - s * 0.15, y, s * 0.3, s * 0.5);
+      	ctx.fillRect(x - s * 0.15, up ? y + s * 0.5 : y, s * 0.3, s * 0.5);
       	ctx.beginPath();
       	ctx.moveTo(x - s * 0.45, y + s * 0.5);
       	ctx.lineTo(x + s * 0.45, y + s * 0.5);
-      	ctx.lineTo(x, y + s);
+      	ctx.lineTo(x, up ? y : y + s);
       	ctx.closePath();
       	ctx.fill();
       }
@@ -1514,10 +1579,10 @@ function place(g) { // place down piece
 		}
 		ctx.fillStyle = "#03000f";
 		ctx.fillRect(g.left, g.top, brw, brh);
-		gridlines(g);
+		if (appear.grid) gridlines(g);
 		drawb(g);
 		if (g.curr.name) drawcurr(g, now);
-		if (!g.ai && !g.dead) {
+		if (!g.ai && !g.dead && appear.ghost) {
 			ctx.globalAlpha = 0.54;
 			let gdy = 0;
 			while (!collision(g, g.curr.matrix, g.curr.x, g.curr.y + gdy)) gdy += 1;
@@ -1554,51 +1619,55 @@ function place(g) { // place down piece
 	}
 	const qs = Math.min(g.size * 0.7, brh / 20);
 	const ql = g.left + brw + 20 * u;
+	const qf = appear.queue == "flip";
+	const qt = qf ? g.top + 1.4 * qs : g.top;
+	const hl = appear.hold == "left" ? g.left - 28 * u - 4 * qs : ql;
 	if (!gone) {
 		ctx.fillStyle = "#03000f";
-		ctx.fillRect(ql, g.top, 4 * qs, 14 * qs);
-		const qoff = A.on ? -3 * (1 - easeOutBack((now - g.qAt) * A.speed / 300)) : 0; // queue slides down a slot with a little bounce
+		ctx.fillRect(ql, qt, 4 * qs, 14 * qs);
+		const qoff = A.on ? (qf ? 3 : -3) * (1 - easeOutBack((now - g.qAt) * A.speed / 300)) : 0; // queue slides down a slot with a little bounce
 		ctx.save();
 		ctx.beginPath();
-		ctx.rect(ql - qs, g.top, 6 * qs, 14 * qs);
+		ctx.rect(ql - qs, qt, 6 * qs, 14 * qs);
 		ctx.clip();
 		for (let i = 0; i < 5; i++) {
 			const name = g.bag[i];
-			const top = 12 - 3 * i + qoff;
+			const top = (qf ? 3 * i : 12 - 3 * i) + qoff;
 			if (i == 0) {ctx.shadowColor = "rgba(255, 255, 255, 0.85)"; ctx.shadowBlur = qs * 0.7;} // glow on the next piece
-			drawm(g, name, name == "I" || name == "O" ? 0 : 0.5, top, ql, g.top, qs);
+			drawm(g, name, name == "I" || name == "O" ? 0 : 0.5, top, ql, qt, qs);
 			ctx.shadowBlur = 0;
 			ctx.shadowColor = "transparent";
-			if (i < 4) for (let x = 0; x < 4; x++) drawc(g, trash, x, top - 1, ql, g.top, qs);
+			if (i < 4) for (let x = 0; x < 4; x++) drawc(g, trash, x, top + (qf ? 2 : -1), ql, qt, qs);
 		}
 		ctx.restore();
 		drawpop(g, brh);
-		arrow(ql + 2 * qs, g.top + 14.3 * qs, qs * 1.2, "#33ff33");
-		const hy = g.top + 15.8 * qs;
+		if (qf) arrow(ql + 2 * qs, g.top, qs * 1.2, "#33ff33", true);
+		else arrow(ql + 2 * qs, g.top + 14.3 * qs, qs * 1.2, "#33ff33");
+		const hy = appear.hold == "left" ? g.top : g.top + 15.8 * qs;
 		if (g.held.name) {
 			ctx.globalAlpha = g.holdA;
 			const hs = 1 + 0.4 * spike(now - g.holdAt, 16, 340); // held piece pops when you swap
 			ctx.save();
-			ctx.translate(ql + 2 * qs, hy + qs);
+			ctx.translate(hl + 2 * qs, hy + qs);
 			ctx.scale(hs, hs);
-			ctx.translate(-(ql + 2 * qs), -(hy + qs));
-			drawm(g, g.held.name, g.held.name == "I" || g.held.name == "O" ? 0 : 0.5, 0, ql, hy, qs);
+			ctx.translate(-(hl + 2 * qs), -(hy + qs));
+			drawm(g, g.held.name, g.held.name == "I" || g.held.name == "O" ? 0 : 0.5, 0, hl, hy, qs);
 			ctx.restore();
 			ctx.globalAlpha = 1;
 		}
-		arrow(ql + 2 * qs, hy + 2.3 * qs, qs * 1.2, "#ff3333");
+		arrow(hl + 2 * qs, hy + 2.3 * qs, qs * 1.2, "#ff3333");
 	}
 	g.fade += ((gone ? 0.45 : 1) - g.fade) * (A.on ? 1 - Math.exp(-6 * g.fdt) : 1);
 	ctx.globalAlpha = g.fade;
 	ctx.font = `bold ${Math.max(9, Math.round(24 * u))}px Kanchenjunga`;
 	ctx.fillStyle = "#bdb7ff";
 	{
-		const hv = [g.combo, g.surge, g.sent];
-		const hn = ["Combo", "Surge", "Sent"];
+		const hv = [g.combo, g.surge, g.sent, g.b2b];
+		const hn = ["Combo", "Surge", "Sent", "B2B"];
 		const h = g.hud;
 		const sm = A.on ? 1 - Math.exp(-14 * g.fdt) : 1;
 		hv.forEach((v, i) => {
-			const y = g.top + (30 + 35 * i) * u;
+			const y = g.top + (30 + 35 * i) * u + (appear.hold == "left" ? 4.6 * qs : 0);
 			let up = 0;
 			if (v !== h.t[i]) { // value changed: the text spikes up in size, then eases back
 				h.at[i] = now;
@@ -1614,6 +1683,12 @@ function place(g) { // place down piece
 			if (up > 0 && !gone) confettiAt(x + w / 2, y - 10 * u, "#bdb7ff", Math.round((3 + Math.min(up, 8)) * (g.ai ? 0.5 : 1)), {dir: -Math.PI * 0.75, spread: 1.3, speed: 280, size: 3 + 3 * Math.min(1.5, u)}); // same color as the text
 			ctx.save();
 			ctx.translate(x + w / 2, y - 7 * u);
+			if (i == 3 && v > 0 && A.on) { // B2B jiggles harder the higher it gets
+				const jm = Math.min(v, 30) * A.shake * (gone ? 0 : 1);
+				const jt = now * 0.04;
+				ctx.translate(Math.sin(jt * 1.3) * jm * 0.25 * u, Math.sin(jt * 1.9 + 1.2) * jm * 0.2 * u);
+				ctx.rotate(Math.sin(jt * 1.1 + 0.6) * Math.min(0.5, jm * 0.012));
+			}
 			ctx.scale(sc, sc);
 			ctx.fillText(t, -w / 2, 7 * u);
 			ctx.restore();
@@ -1724,7 +1799,7 @@ function place(g) { // place down piece
 			const row = Math.floor(i / 2);
 			g.size = miniSize;
 			g.u = Math.min(1, miniSize / 24);
-			g.left = side == 0 ? 14 : cw - miniW - 14;
+			g.left = side == 0 ? 14 + (appear.hold == "left" ? 4 * Math.min(miniSize * 0.7, miniH / 20) + 28 * g.u : 0) : cw - miniW - 14;
 			g.top = (ch - totalH) / 2 + row * (miniH + gapY) + 12;
 			g.labelY = g.top - 5;
 		});
@@ -1793,8 +1868,11 @@ function render(time) { // render board
 	const cw = window.innerWidth;
 	const ch = window.innerHeight;
 	if (screen == "controls") {drawcontrols(cw, ch); requestAnimationFrame(render); return;}
+	if (screen == "settings") {drawhub(cw, ch); requestAnimationFrame(render); return;}
+	if (screen == "appearance") {drawappear(cw, ch); requestAnimationFrame(render); return;}
 	if (screen == "menu") {
 		drawmenu(cw, ch);
+		drawReminder(cw, 28);
 		requestAnimationFrame(render);
 		return;
 	}
@@ -1861,6 +1939,7 @@ function render(time) { // render board
 		ctx.fillText(`${mm}:${ss < 10 ? "0" : ""}${ss.toFixed(1)}`, canvas.width - 14, 26);
 		ctx.restore();
 	}
+	drawReminder(cw, 52);
 	ctx.textAlign = "center";
 	ctx.fillStyle = "#bdb7ff";
 	if (L.focused) {
@@ -2339,6 +2418,104 @@ let frameId = 0;
       	} catch (e) {}
       }
       loadctl();
+      const SETTINGS_VERSION = 2; // bump when settings change; players are asked to review them
+      let settingsSeen = NaN;
+      try {settingsSeen = Number(localStorage.getItem("4wide-settings-ver"));} catch (e) {}
+      function settingsStale() { // saved settings version doesn't match the code
+      	return settingsSeen !== SETTINGS_VERSION;
+      }
+      function markSettingsSeen() { // the player has been through the settings
+      	settingsSeen = SETTINGS_VERSION;
+      	try {localStorage.setItem("4wide-settings-ver", String(SETTINGS_VERSION));} catch (e) {}
+      }
+      function drawReminder(cw, y) { // top right reminder
+      	if (!settingsStale()) return;
+      	ctx.save();
+      	ctx.textAlign = "right";
+      	ctx.font = "bold 18px Kanchenjunga";
+      	ctx.globalAlpha = 0.75 + 0.25 * Math.sin(performance.now() / 300);
+      	ctx.fillStyle = "#ffdd33";
+      	ctx.fillText("Go through the settings first!", cw - 14, y);
+      	ctx.restore();
+      }
+      const defaultAppear = {queue: "normal", hold: "right", grid: true, ghost: true};
+      let appear = {...defaultAppear};
+      function saveAppear() { // save appearance settings
+      	try {localStorage.setItem("4wide-appearance", JSON.stringify(appear));} catch (e) {}
+      }
+      function loadAppear() { // load appearance settings
+      	try {
+      		const d = JSON.parse(localStorage.getItem("4wide-appearance"));
+      		if (!d) return;
+      		if (d.queue == "normal" || d.queue == "flip") appear.queue = d.queue;
+      		if (d.hold == "right" || d.hold == "left") appear.hold = d.hold;
+      		if (typeof d.grid == "boolean") appear.grid = d.grid;
+      		if (typeof d.ghost == "boolean") appear.ghost = d.ghost;
+      	} catch (e) {}
+      }
+      loadAppear();
+      const appInfo = [
+      	{label: "Queue", get: () => appear.queue == "flip" ? "upside-down" : "normal", step: () => {appear.queue = appear.queue == "flip" ? "normal" : "flip";}},
+      	{label: "Hold", get: () => appear.hold, step: () => {appear.hold = appear.hold == "left" ? "right" : "left";}},
+      	{label: "Animations", get: () => A.name, step: d => setAnim((animPresets.indexOf(A) + d + animPresets.length) % animPresets.length)},
+      	{label: "Gridlines", get: () => appear.grid ? "on" : "off", step: () => {appear.grid = !appear.grid;}},
+      	{label: "Ghost piece", get: () => appear.ghost ? "on" : "off", step: () => {appear.ghost = !appear.ghost;}}
+      ];
+      let hsel = 0;
+      let asel = 0;
+      function drawlist(cw, ch, title, labels, cur, hint) { // simple centered list screen
+      	canvas.width = cw;
+      	canvas.height = ch;
+      	ctx.fillStyle = "#120038";
+      	ctx.fillRect(0, 0, cw, ch);
+      	ctx.textAlign = "center";
+      	ctx.fillStyle = "#bdb7ff";
+      	ctx.font = "bold 48px Kanchenjunga";
+      	ctx.fillText(title, cw / 2, 70);
+      	const gap = Math.max(24, Math.min(46, (ch - 230) / labels.length));
+      	const fs = Math.max(14, Math.min(24, gap * 0.6));
+      	labels.forEach((t, i) => {
+      		const y = 150 + i * gap;
+      		if (i == cur) {
+      			ctx.fillStyle = "#2a0a6b";
+      			ctx.fillRect(cw / 2 - 380, y - fs * 1.05, 760, fs * 1.45);
+      		}
+      		ctx.fillStyle = i == cur ? "#ffffff" : "#bdb7ff";
+      		ctx.font = `bold ${fs}px Kanchenjunga`;
+      		ctx.fillText(t, cw / 2, y);
+      	});
+      	ctx.fillStyle = "#bdb7ff";
+      	ctx.font = "14px Kanchenjunga";
+      	ctx.fillText(hint, cw / 2, ch - 40);
+      	ctx.textAlign = "start";
+      }
+      function drawhub(cw, ch) { // settings categories
+      	drawlist(cw, ch, "SETTINGS", ["Controls  >", "Appearance  >", "Back"], hsel, "Up/Down  select     Enter  open     Esc  back");
+      }
+      function hubkey(event) { // settings categories input
+      	const k = event.key;
+      	if (k == "ArrowUp") hsel = (hsel + 2) % 3;
+      	else if (k == "ArrowDown") hsel = (hsel + 1) % 3;
+      	else if (k == "Escape") {markSettingsSeen(); screen = "menu";}
+      	else if (k == "Enter" || k == " ") {
+      		if (hsel == 0) {screen = "controls"; csel = 0; binding = null; bindmsg = "";}
+      		else if (hsel == 1) {screen = "appearance"; asel = 0;}
+      		else {markSettingsSeen(); screen = "menu";}
+      	}
+      }
+      function drawappear(cw, ch) { // appearance screen
+      	drawlist(cw, ch, "APPEARANCE", [...appInfo.map(r => `${r.label}:  < ${r.get()} >`), "Back"], asel, "Up/Down  select     Left/Right  change     Esc  back");
+      }
+      function appkey(event) { // appearance screen input
+      	const k = event.key;
+      	const n = appInfo.length + 1;
+      	if (k == "ArrowUp") asel = (asel + n - 1) % n;
+      	else if (k == "ArrowDown") asel = (asel + 1) % n;
+      	else if (k == "Escape") screen = "settings";
+      	else if (asel == appInfo.length) {if (k == "Enter" || k == " ") screen = "settings";}
+      	else if (k == "ArrowLeft") {appInfo[asel].step(-1); saveAppear();}
+      	else if (k == "ArrowRight" || k == "Enter" || k == " ") {appInfo[asel].step(1); saveAppear();}
+      }
       function dirpress(dir, now) { // left/right pressed
       	inp.order = inp.order.filter(d => d != dir);
       	inp.order.push(dir);
@@ -2423,7 +2600,7 @@ let frameId = 0;
       	ctx.textAlign = "center";
       	ctx.fillStyle = "#bdb7ff";
       	ctx.font = "bold 48px Kanchenjunga";
-      	ctx.fillText("SETTINGS", cw / 2, 70);
+      	ctx.fillText("CONTROLS", cw / 2, 70);
       	const top = 135;
       	const gap = Math.min(40, (ch - top - 110) / (rs.length + 1));
       	const fs = Math.max(14, Math.min(24, gap * 0.6));
@@ -2468,14 +2645,14 @@ let frameId = 0;
       	const row = rs[csel];
       	if (event.key == "ArrowUp") csel = (csel + rs.length - 1) % rs.length;
       	else if (event.key == "ArrowDown") csel = (csel + 1) % rs.length;
-      	else if (event.key == "Escape") screen = "menu";
+      	else if (event.key == "Escape") screen = "settings";
       	else if ((event.key == "ArrowLeft" || event.key == "ArrowRight") && row.type == "h") {
       		adjh(row.info, (event.key == "ArrowLeft" ? -1 : 1) * (event.shiftKey ? 5 : 1));
       		savectl();
       	} else if (event.key == "Enter" || event.key == " ") {
       		if (row.type == "key") {binding = row.action; bindmsg = "";}
       		else if (row.type == "reset") {keys = {...defaultKeys}; handling = {...defaultHandling}; savectl();}
-      		else if (row.type == "back") screen = "menu";
+      		else if (row.type == "back") screen = "settings";
       	}
       }
       const font = new FontFace("Kanchenjunga", "url(https://fonts.gstatic.com/s/kanchenjunga/v2/RWmPoKKd5fUmrILiWsjCI6TSroEH.woff2)");
@@ -2525,12 +2702,14 @@ let frameId = 0;
 			bagc = names.indexOf(key.toUpperCase());
 			bagt(bagc);
 		} else if (row.type == "controls" && (key == "Enter" || key == " ")) {
-			screen = "controls"; csel = 0; binding = null; bindmsg = "";
+			screen = "settings"; hsel = 0;
 		} else if (key == "Enter" || key == " ") {
 			start();
 		}
 		return;
 	}
+	if (screen == "settings") {hubkey(event); return;}
+	if (screen == "appearance") {appkey(event); return;}
 	if (screen == "controls") {ctlkey(event); return;}
 	if (event.key == "r" || event.key == "R") {
 		start();
