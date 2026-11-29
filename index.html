@@ -1894,7 +1894,7 @@ function render(time) { // render board
 			ctx.fillText(`${aiPps(g).toFixed(1)} PPS, looks ${lv.look} ahead`, mid, y + 25);
 		});
 		ctx.font = "16px Kanchenjunga";
-		const hints = ["1-0  skill", "- = speed (Shift: ±1)", ...(bots.length > 1 ? ["Tab  switch cpu"] : []), tour ? "R  new tournament" : "R  restart", "M  menu", ...(tour ? ["S  skip match", "Space  next match"] : []), ...(setup.spinall ? ["everything is a spin"] : []), ...(bagp().length < names.length ? [`bag: ${bagp().join(" ")}`] : [])];
+		const hints = ["1-0  skill", "- = speed (Shift: ±1)", ...(bots.length > 1 ? [keylabel(keys.cpu) + "  switch cpu"] : []), tour ? "R  new tournament" : "R  restart", "M  menu", ...(tour ? ["S  skip match", "Space  next match"] : []), ...(setup.spinall ? ["everything is a spin"] : []), ...(bagp().length < names.length ? [`bag: ${bagp().join(" ")}`] : [])];
 		hints.forEach((h, i) => ctx.fillText(h, mid, y0 + bots.length * 60 + 20 + i * 25));
 	} else {
 		const m = modes[setup.mode];
@@ -1902,7 +1902,7 @@ function render(time) { // render board
 		ctx.font = "bold 20px Kanchenjunga";
 		ctx.fillText(`${m.name.toUpperCase()}   ${alive} of ${gs.length} alive   target: ${setup.target == "even" ? "evenly spread" : "highest stack"}`, cw / 2, 24);
 		ctx.font = "15px Kanchenjunga";
-		ctx.fillText(`1-0 skill   - = speed (Shift: ±1)   Tab switch cpu (> marks it)   R restart   M menu${setup.spinall ? "   everything is a spin" : ""}`, cw / 2, ch - 8);
+		ctx.fillText(`1-0 skill   - = speed (Shift: ±1)   ${keylabel(keys.cpu)} switch cpu (> marks it)   R restart   M menu${setup.spinall ? "   everything is a spin" : ""}`, cw / 2, ch - 8);
 		for (const g of gs) {
 			const lv = g.ai ? levels[g.cfg.level] : null;
 			ctx.globalAlpha = g.dead ? 0.5 : 1;
@@ -2282,9 +2282,9 @@ let frameId = 0;
       let last = 0;
       const FRAME = 1000 / 60; // one frame in ms
       const SDF_MAX = 100;
-      const reserved = ["r", "m", "Escape", "Tab", "-", "=", "_", "+", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
-      const defaultKeys = {left: "ArrowLeft", right: "ArrowRight", soft: "ArrowDown", hard: " ", cw: "ArrowUp", ccw: "z", flip: "a", hold: "c", morph: "x"};
-      const keyNames = {left: "Move left", right: "Move right", soft: "Soft drop", hard: "Hard drop", cw: "Rotate CW", ccw: "Rotate CCW", flip: "Rotate 180", hold: "Hold", morph: "Toggle U / UL"};
+      const reserved = ["r", "m", "Escape", "-", "=", "_", "+", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+      const defaultKeys = {left: "ArrowLeft", right: "ArrowRight", soft: "ArrowDown", hard: " ", cw: "ArrowUp", ccw: "z", flip: "a", hold: "c", morph: "x", cpu: "Tab"};
+      const keyNames = {left: "Move left", right: "Move right", soft: "Soft drop", hard: "Hard drop", cw: "Rotate CW", ccw: "Rotate CCW", flip: "Rotate 180", hold: "Hold", morph: "Toggle U / UL", cpu: "Switch CPU"};
       const keyOrder = Object.keys(defaultKeys);
       const defaultHandling = {das: 7, arr: 1, dcd: 0, sdf: 60};
       const handlingInfo = [{key: "das", label: "DAS", max: 20}, {key: "arr", label: "ARR", max: 15}, {key: "dcd", label: "DCD", max: 15}, {key: "sdf", label: "SDF"}];
@@ -2321,6 +2321,10 @@ let frameId = 0;
       		if (d.keys) {
       			const k = {...defaultKeys};
       			for (const a of keyOrder) if (typeof d.keys[a] == "string" && d.keys[a]) k[a] = d.keys[a];
+      			if (typeof d.keys.cpu != "string") { // older save without this action: pick a free key for it
+      				const used = Object.values({...k, cpu: null});
+      				k.cpu = ["Tab", "q", "w", "e", "t"].find(c => !used.includes(c));
+      			}
       			if (new Set(Object.values(k)).size == keyOrder.length) keys = k;
       		}
       		if (d.handling) {
@@ -2451,7 +2455,7 @@ let frameId = 0;
       	if (binding) {
       		if (event.key == "Escape") {binding = null; bindmsg = ""; return;}
       		const k = norm(event.key);
-      		if (["Shift", "Control", "Alt", "Meta", "CapsLock"].includes(k)) return;
+      		if (["CapsLock"].includes(k)) return;
       		if (reserved.includes(k)) {bindmsg = `${keylabel(k)} is reserved`; return;}
       		const other = keyOrder.find(a => a != binding && keys[a] == k);
       		if (other) keys[other] = keys[binding];
@@ -2534,7 +2538,7 @@ let frameId = 0;
 	} else if (event.key == "m" || event.key == "M" || event.key == "Escape") {
 		screen = "menu";
 		return;
-	} else if (event.key == "Tab") {
+	} else if (actionof(event.key) == "cpu") {
 		const list = gs.filter(g => g.ai && !g.dead);
 		if (list.length > 1) tuned = list[(list.indexOf(tuned) + 1) % list.length];
 		return;
