@@ -682,30 +682,43 @@ function send(g, n) { // route garbage to the other boards
 function joinList(a) { // "A", "A and B", "A, B, and C"
 	return a.length < 3 ? a.join(" and ") : a.slice(0, -1).join(", ") + ", and " + a[a.length - 1];
 }
-function explainText(g) { // why the trainer picked this spot
+function sameMove(a, b) { // same placement and same hold choice
+	if (!a || !b || !a.cells || !b.cells || !!a.hold != !!b.hold) return false;
+	const k = c => c.map(([x, y]) => x + "," + y).sort().join("|");
+	return k(a.cells) == k(b.cells);
+}
+function explainText(g) { // why the trainer picked this spot, using only as much lookahead as it needs
 	const h = trainHint(g);
 	if (!h || !h.chain || h.chain.length == 0) return "No good spot was found for this piece.";
-	const cur = h.chain[0];
-	const fut = h.chain.slice(1);
-	const use = fut.filter(st => st.lines > 0);
+	const maxL = setup.comboAssist ? 1 : 10;
+	const target = {cells: h.cells, hold: h.hold};
+	let L = maxL;
+	let chain = h.chain;
+	const keep = sty;
+	for (let d = 0; d < maxL; d++) { // smallest lookahead that still picks this exact move
+		think(g, {look: d, style: "free"});
+		if (sameMove(lastBest, target)) {
+			L = d;
+			chain = [];
+			for (let n = lastChain; n; n = n.prev) chain.unshift(n.step);
+			break;
+		}
+	}
+	sty = keep;
+	const cur = chain[0];
+	const q = g.bag;
+	const nm = i => q[i] || "?";
 	let out = "";
-	if (h.hold) out += `Hold first, then place the ${cur.name} here. `;
-	if (cur.lines > 0) out += `This clears ${cur.lines} line${cur.lines == 1 ? "" : "s"}${cur.spin ? " with a spin" : ""}${cur.combo > 1 ? `, keeping your combo at ${cur.combo}` : ""}. `;
-	const held = use.some(st => st.src === "hold");
-	const slotOf = st => st.src === "hold" ? "in hold" : ordq(st.src) + " in the queue";
-	if (use.length == 0) {
-		out += cur.lines > 0 ? "No further clear is in reach yet, so this keeps the stack low for what comes next." : `No clear is reachable within the next ${fut.length} piece${fut.length == 1 ? "" : "s"}, so this keeps the stack low and flat for whatever comes.`;
-	} else if (use.length == 1) {
-		const st = use[0];
-		if (st.src === 1) out += `${cur.lines > 0 ? "It also" : "This"} allows a spot for the next piece, ${st.name}.`;
-		else if (st.src === "hold") out += `${cur.lines > 0 ? "It also" : "This"} makes a spot for the ${st.name} you have in hold.`;
-		else out += `This is because there is a ${st.name} ${ordq(st.src)} in the queue.`;
-	} else if (use.length == 2 && !held) {
-		out += `This goes here because there is a ${use[0].name} and a ${use[1].name} ${ordq(use[0].src)} and ${ordq(use[1].src)} in the queue.`;
-	} else if (!held && use.every((st, k) => st.src === k + 1)) {
-		out += `This sets up for the ${joinList(use.map(st => st.name))} next in the queue.`;
-	} else {
-		out += `This sets up for the ${joinList(use.map(st => `${st.name} (${st.src === "hold" ? "in hold" : ordq(st.src)})`))}${held ? "" : " in the queue"}.`;
+	if (h.hold) out += "Hold first, then place it here. ";
+	if (cur && cur.lines > 0) out += `This clears ${cur.lines} line${cur.lines == 1 ? "" : "s"}${cur.spin ? " with a spin" : ""}${cur.combo > 1 ? `, keeping your combo at ${cur.combo}` : ""}. `;
+	const also = cur && cur.lines > 0;
+	if (L == 0) out += `${also ? "It also" : "This"} allows a spot for the next piece, ${nm(0)}.`;
+	else if (L == 1) out += `This is because there is a ${nm(1)} 2nd in the queue.`;
+	else if (L == 2) out += `This goes here because there is a ${nm(1)} and a ${nm(2)} 2nd and 3rd in the queue.`;
+	else {
+		const ps = [];
+		for (let i = 1; i <= L; i++) ps.push(nm(i));
+		out += `This sets up for the ${joinList(ps)}, ${ordq(2)} through ${ordq(L + 1)} in the queue.`;
 	}
 	return out;
 }
