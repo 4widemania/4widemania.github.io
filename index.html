@@ -247,6 +247,7 @@ function setgames(defs) { // create the boards for a round
 	tuned = gs.find(g => g.ai) || gs[0];
 	view = p.ai ? null : p; // the board shown large
 	confetti = [];
+	expl = null;
 	celebrateFor = 0;
 	unrated = false;
 	unrated = bw == 4 && (setup.comboAssist || setup.trainer);
@@ -640,7 +641,11 @@ function send(g, n) { // route garbage to the other boards
       	const keep = sty;
       	think(g, {look: look, style: "free"});
       	sty = keep;
-      	if (lastBest && lastBest.cells) g.hint = {cells: lastBest.cells, hold: !!lastBest.hold};
+      	if (lastBest && lastBest.cells) {
+      		const chain = [];
+      		for (let n = lastChain; n; n = n.prev) chain.unshift(n.step);
+      		g.hint = {cells: lastBest.cells, hold: !!lastBest.hold, chain: chain, cur: g.curr.name};
+      	}
       	return g.hint;
       }
       function drawhint(g) { // outline only, no fill
@@ -671,7 +676,89 @@ function send(g, n) { // route garbage to the other boards
       	}
       	ctx.restore();
       }
-      function spawn(g) { // spawn next piece
+      function ordq(n) { // queue slot label
+	return n == 1 ? "next" : n == 2 ? "2nd" : n == 3 ? "3rd" : n + "th";
+}
+function joinList(a) { // "A", "A and B", "A, B, and C"
+	return a.length < 3 ? a.join(" and ") : a.slice(0, -1).join(", ") + ", and " + a[a.length - 1];
+}
+function explainText(g) { // why the trainer picked this spot
+	const h = trainHint(g);
+	if (!h || !h.chain || h.chain.length == 0) return "No good spot was found for this piece.";
+	const cur = h.chain[0];
+	const fut = h.chain.slice(1);
+	const use = fut.filter(st => st.lines > 0);
+	let out = "";
+	if (h.hold) out += `Hold first, then place the ${cur.name} here. `;
+	if (cur.lines > 0) out += `This clears ${cur.lines} line${cur.lines == 1 ? "" : "s"}${cur.spin ? " with a spin" : ""}${cur.combo > 1 ? `, keeping your combo at ${cur.combo}` : ""}. `;
+	const held = use.some(st => st.src === "hold");
+	const slotOf = st => st.src === "hold" ? "in hold" : ordq(st.src) + " in the queue";
+	if (use.length == 0) {
+		out += cur.lines > 0 ? "No further clear is in reach yet, so this keeps the stack low for what comes next." : `No clear is reachable within the next ${fut.length} piece${fut.length == 1 ? "" : "s"}, so this keeps the stack low and flat for whatever comes.`;
+	} else if (use.length == 1) {
+		const st = use[0];
+		if (st.src === 1) out += `${cur.lines > 0 ? "It also" : "This"} allows a spot for the next piece, ${st.name}.`;
+		else if (st.src === "hold") out += `${cur.lines > 0 ? "It also" : "This"} makes a spot for the ${st.name} you have in hold.`;
+		else out += `This is because there is a ${st.name} ${ordq(st.src)} in the queue.`;
+	} else if (use.length == 2 && !held) {
+		out += `This goes here because there is a ${use[0].name} and a ${use[1].name} ${ordq(use[0].src)} and ${ordq(use[1].src)} in the queue.`;
+	} else if (!held && use.every((st, k) => st.src === k + 1)) {
+		out += `This sets up for the ${joinList(use.map(st => st.name))} next in the queue.`;
+	} else {
+		out += `This sets up for the ${joinList(use.map(st => `${st.name} (${st.src === "hold" ? "in hold" : ordq(st.src)})`))}${held ? "" : " in the queue"}.`;
+	}
+	return out;
+}
+function toggleExplain() { // pause / resume the trainer explanation
+	if (expl) {
+		const d = performance.now() - expl.at;
+		for (const g of gs) {
+			for (const k of ["startT", "last", "lockat", "qAt", "spawnAt", "born", "next", "diedAt", "inAt", "fxt"]) if (g[k]) g[k] += d;
+			if (g.pop && g.pop.born) g.pop.born += d;
+			if (g.fl) for (const f of g.fl) f.born += d;
+		}
+		inp = newinp();
+		expl = null;
+		return;
+	}
+	if (over || !p || p.ai || p.dead || !trainOn(p) || !p.curr.name) return;
+	expl = {at: performance.now(), text: explainText(p)};
+}
+function drawExplain(cw, ch) { // pause panel with the explanation
+	ctx.save();
+	const fs = Math.max(15, Math.min(24, cw / 40));
+	ctx.font = `bold ${fs}px Kanchenjunga`;
+	const maxW = Math.min(cw - 60, 860);
+	const lines = [];
+	let line = "";
+	for (const w of expl.text.split(" ")) {
+		const t = line ? line + " " + w : w;
+		if (line && ctx.measureText(t).width > maxW) {lines.push(line); line = w;} else line = t;
+	}
+	if (line) lines.push(line);
+	const lh = fs * 1.4;
+	const pw = maxW + 40;
+	const ph = lh * (lines.length + 2) + 24;
+	const x0 = (cw - pw) / 2;
+	const y0 = ch - ph - 16;
+	ctx.globalAlpha = 0.93;
+	ctx.fillStyle = "#120038";
+	ctx.fillRect(x0, y0, pw, ph);
+	ctx.globalAlpha = 1;
+	ctx.strokeStyle = "#33ffee";
+	ctx.lineWidth = 2;
+	ctx.strokeRect(x0, y0, pw, ph);
+	ctx.textAlign = "center";
+	ctx.fillStyle = "#33ffee";
+	ctx.fillText("PAUSED - why this spot?", cw / 2, y0 + lh + 4);
+	ctx.fillStyle = "#ffffff";
+	lines.forEach((t, i) => ctx.fillText(t, cw / 2, y0 + lh * (i + 2) + 6));
+	ctx.fillStyle = "#bdb7ff";
+	ctx.font = `${Math.round(fs * 0.8)}px Kanchenjunga`;
+	ctx.fillText(`${keylabel(keys.explain)}  resume`, cw / 2, y0 + ph - 8);
+	ctx.restore();
+}
+function spawn(g) { // spawn next piece
       	bagf(g.bag);
       	g.rotated = false;
       	const next = g.bag.shift();
@@ -1180,7 +1267,7 @@ function place(g) { // place down piece
       	}
       	return out;
       }
-      function child(node, done, spin, held, i, first, name, nextName=null) {
+      function child(node, done, spin, held, i, first, name, nextName=null, src=null) {
       	const combo = done.lines > 0 ? node.combo + 1 : 0;
       	const atk = done.lines > 0 ? power(done.lines, combo, spin && !sty.nospin) : 0; // plain stackers don't count on spin damage
       	let total = node.total + atk * 3 + done.lines * 2;
@@ -1210,7 +1297,7 @@ function place(g) { // place down piece
       	// Spin rewards apply at every board width, not only on wider boards.
       	if (spin && sty.nospin) total -= 12; // plain stackers pick the same placement without the final rotation
       	else if (spin) total += (name == "T" ? sty.tB : sty.aB) * (done.lines > 0 ? 1 : 0.28);
-      	return {rows: done.rows, combo: combo, total: total, held: held, i: i, first: first || node.first, broke: broke, value: total + evaluate(done.rows, nextName)};
+      	return {rows: done.rows, combo: combo, total: total, held: held, i: i, first: first || node.first, broke: broke, chain: {step: {name: name, lines: done.lines, spin: !!spin, combo: combo, src: src}, prev: node.chain || null}, value: total + evaluate(done.rows, nextName)};
       }
       function think(g, opt) { // decide which move is best
       	setupCache = new Map();
@@ -1231,10 +1318,11 @@ function place(g) { // place down piece
       	for (const root of roots) {
       		for (const c of reach(g, root.name, root.x, root.y, root.rot)) {
       			const node = {rows: rows, combo: g.combo, total: -c.path.length * 0.05};
-      			beam.push(child(node, stick(rows, c.cells), c.spin, root.held, root.i, {hold: root.hold, path: c.path, cells: c.cells, name: c.name}, c.name, seq[root.i]));
+      			beam.push(child(node, stick(rows, c.cells), c.spin, root.held, root.i, {hold: root.hold, path: c.path, cells: c.cells, name: c.name}, c.name, seq[root.i], root.hold ? (held ? "hold" : 1) : 0));
       		}
       	}
       	lastBest = null;
+      	lastChain = null;
       	if (beam.length == 0) return ["drop"];
       	function prune(nodes) {
       		const best = new Map();
@@ -1261,14 +1349,14 @@ function place(g) { // place down piece
       	for (let d = 1; d <= look; d++) {
       		const next = [];
       		for (const node of beam) {
-      			const opts = [{name: seq[node.i], held: node.held, i: node.i + 1}];
-      			if (node.held) opts.push({name: node.held, held: seq[node.i], i: node.i + 1});
-      			else if (seq[node.i + 1]) opts.push({name: seq[node.i + 1], held: seq[node.i], i: node.i + 2});
+      			const opts = [{name: seq[node.i], held: node.held, i: node.i + 1, src: node.i}];
+      			if (node.held) opts.push({name: node.held, held: seq[node.i], i: node.i + 1, src: "hold"});
+      			else if (seq[node.i + 1]) opts.push({name: seq[node.i + 1], held: seq[node.i], i: node.i + 2, src: node.i + 1});
       			for (const option of opts) {
       				if (!option.name) continue;
       				for (const placement of futurePlacements(node.rows, option.name)) {
       					const done = stick(node.rows, placement.cells);
-      					next.push(child(node, done, placement.spin, option.held, option.i, null, placement.name, seq[option.i]));
+      					next.push(child(node, done, placement.spin, option.held, option.i, null, placement.name, seq[option.i], option.src));
       				}
       			}
       		}
@@ -1276,6 +1364,7 @@ function place(g) { // place down piece
       		beam = prune(next);
       	}
       	let best = beam[0].first;
+      	lastChain = beam[0].chain;
       	const shaky = !opt && g.shake > 0.01; // a shaking board doubles the odds of a misdrop
       	g.planShaken = shaky;
       	const slipRate = opt ? 0 : (levelMistake[g.cfg.level] || 0) * (shaky ? 2 : 1); // trainer hints (opt) are never flawed
@@ -1878,7 +1967,7 @@ function render(time) { // render board
 	}
 	frameId += 1;
 	if (tour && over && !tour.champ && performance.now() >= tour.nextAt) tourAdvance();
-	if (!over) {
+	if (!over && !expl) {
 		const n = gs.length;
 		for (let k = 0; k < n; k++) { // rotate the order so no cpu always thinks first
 			const g = gs[(k + frameId) % n];
@@ -1929,7 +2018,7 @@ function render(time) { // render board
 		for (const g of gs) draw(g);
 	}
 	{ // match stopwatch, top right; freezes when the round ends
-		const el = Math.max(0, ((over || performance.now()) - gs[0].startT) / 1000);
+		const el = Math.max(0, ((over || (expl ? expl.at : performance.now())) - gs[0].startT) / 1000);
 		const mm = Math.floor(el / 60);
 		const ss = el - mm * 60;
 		ctx.save();
@@ -2037,6 +2126,7 @@ function render(time) { // render board
 	lastConfT = cn;
 	confettiDraw();
 	ctx.textAlign = "start";
+	if (expl) drawExplain(cw, ch);
 	requestAnimationFrame(render);
 }
       const canvas = document.querySelector("canvas");
@@ -2326,6 +2416,7 @@ function render(time) { // render board
       let setupCache = new Map();
       let potCache = new Map();
       let lastBest = null;
+      let lastChain = null; // linked list of the planned moves behind lastBest
       const acts = {
       	hold: g => g.hold && swap(g),
       	left: g => move(g, -1, 0),
@@ -2359,11 +2450,12 @@ let frameId = 0;
       let pres = {};
       let gravity = 1;
       let last = 0;
+      let expl = null; // trainer explanation pause: {at, text} while paused
       const FRAME = 1000 / 60; // one frame in ms
       const SDF_MAX = 100;
       const reserved = ["r", "m", "Escape", "-", "=", "_", "+", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
-      const defaultKeys = {left: "ArrowLeft", right: "ArrowRight", soft: "ArrowDown", hard: " ", cw: "ArrowUp", ccw: "z", flip: "a", hold: "c", morph: "x", cpu: "Tab"};
-      const keyNames = {left: "Move left", right: "Move right", soft: "Soft drop", hard: "Hard drop", cw: "Rotate CW", ccw: "Rotate CCW", flip: "Rotate 180", hold: "Hold", morph: "Toggle U / UL", cpu: "Switch CPU"};
+      const defaultKeys = {left: "ArrowLeft", right: "ArrowRight", soft: "ArrowDown", hard: " ", cw: "ArrowUp", ccw: "z", flip: "a", hold: "c", morph: "x", cpu: "Tab", explain: "j"};
+      const keyNames = {left: "Move left", right: "Move right", soft: "Soft drop", hard: "Hard drop", cw: "Rotate CW", ccw: "Rotate CCW", flip: "Rotate 180", hold: "Hold", morph: "Toggle U / UL", cpu: "Switch CPU", explain: "Explain trainer move"};
       const keyOrder = Object.keys(defaultKeys);
       const defaultHandling = {das: 7, arr: 1, dcd: 0, sdf: 60};
       const handlingInfo = [{key: "das", label: "DAS", max: 20}, {key: "arr", label: "ARR", max: 15}, {key: "dcd", label: "DCD", max: 15}, {key: "sdf", label: "SDF"}];
@@ -2403,6 +2495,10 @@ let frameId = 0;
       			if (typeof d.keys.cpu != "string") { // older save without this action: pick a free key for it
       				const used = Object.values({...k, cpu: null});
       				k.cpu = ["Tab", "q", "w", "e", "t"].find(c => !used.includes(c));
+      			}
+      			if (typeof d.keys.explain != "string") { // older save without this action: pick a free key for it
+      				const used = Object.values({...k, explain: null});
+      				k.explain = ["j", "k", "l", "h", "i"].find(c => !used.includes(c));
       			}
       			if (new Set(Object.values(k)).size == keyOrder.length) keys = k;
       		}
@@ -2715,8 +2811,14 @@ let frameId = 0;
 		start();
 		return;
 	} else if (event.key == "m" || event.key == "M" || event.key == "Escape") {
+		expl = null;
 		screen = "menu";
 		return;
+	} else if (actionof(event.key) == "explain") {
+		toggleExplain();
+		return;
+	} else if (expl) {
+		return; // paused: ignore everything else
 	} else if (actionof(event.key) == "cpu") {
 		const list = gs.filter(g => g.ai && !g.dead);
 		if (list.length > 1) tuned = list[(list.indexOf(tuned) + 1) % list.length];
