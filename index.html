@@ -167,12 +167,14 @@
 			load("A8lines", "4_8LINES.mp3"),
 			load("A15lines", "4_15LINES.mp3"),
 			load("A24lines", "4_24LINES.mp3"),
+			load("A50lines", "4_50LINES.mp3"),
 			load("A1linesSpin", "4_1LINES_SPIN.mp3"),
 			load("A2linesSpin", "4_2LINES_SPIN.mp3"),
 			load("A4linesSpin", "4_4LINES_SPIN.mp3"),
 			load("A8linesSpin", "4_8LINES_SPIN.mp3"),
 			load("A15linesSpin", "4_15LINES_SPIN.mp3"),
 			load("A24linesSpin", "4_24LINES_SPIN.mp3"),
+			load("A50linesSpin", "4_50LINES_SPIN.mp3"),
 			load("Aplace", "4_place.wav"),
 			load("Ab2b", "4_b2b.mp3"),
 			load("Acombo", "4_combo.wav"),
@@ -270,7 +272,8 @@ function start() { // start game
 	const c = setup.cpus;
 	const n = setup.counts[m.id];
 	const bot = i => ({name: "CPU " + (i + 1), cfg: c[i]});
-	if (m.id == "duel") setgames([{name: "You"}, {name: "CPU", cfg: c[1]}]);
+	if (m.id == "solo") setgames([{name: "You"}]);
+	else if (m.id == "duel") setgames([{name: "You"}, {name: "CPU", cfg: c[1]}]);
 	else if (m.id == "cvc") setgames([{name: "Left CPU", cfg: c[0]}, {name: "Right CPU", cfg: c[1]}]);
 	else if (m.id == "arena") setgames([{name: "You"}, ...Array.from({length: n}, (_, i) => bot(i))]);
 	else if (m.id == "brawl") setgames(Array.from({length: n}, (_, i) => bot(i)));
@@ -392,7 +395,7 @@ function send(g, n) { // route garbage to the other boards
 	const rs = [{type: "mode"}];
 	if (m.id == "duel") rs.push({type: "skill", cpu: 1, label: "CPU skill"}, {type: "pps", cpu: 1, label: "CPU speed"});
 	else if (m.id == "cvc") rs.push({type: "skill", cpu: 0, label: "Left CPU skill"}, {type: "pps", cpu: 0, label: "Left CPU speed"}, {type: "skill", cpu: 1, label: "Right CPU skill"}, {type: "pps", cpu: 1, label: "Right CPU speed"});
-	else {
+	else if (m.id != "solo") {
 		rs.push({type: "count"});
 		if (m.id == "tourney") rs.push({type: "note"});
 		else {
@@ -521,7 +524,7 @@ function send(g, n) { // route garbage to the other boards
       	if (g.combo > 1) sound("Acombo", pitch, ctx2.currentTime, g.vol);
       	const left = cancel(g, c);
       	if (left > 0) send(g, left);
-      	const sfx = c < 2 ? "A1lines" : c < 4 ? "A2lines" : c < 8 ? "A4lines" : c < 15 ? "A8lines" : c < 24 ? "A15lines" : "A24lines";
+      	const sfx = c < 2 ? "A1lines" : c < 4 ? "A2lines" : c < 8 ? "A4lines" : c < 15 ? "A8lines" : c < 24 ? "A15lines" : c < 50 ? "A24lines" : "A50lines";
       	sound(sfx + (spin ? "Spin" : ""), 1, ctx2.currentTime, g.vol);
       	if (perfect) sound("Aclear", 1, ctx2.currentTime, g.vol);
       	if (c > 0) g.pop = {n: c, perfect: perfect, born: performance.now(), ox: -100 + Math.random() * 60, oy: 0.3 + Math.random() * 0.45, rot: (Math.random() - 0.5) * 0.4, hue: Math.floor(Math.random() * 360), acc: 0}; if (c > 0) popBurst(g, g.pop, c, perfect);
@@ -1958,6 +1961,7 @@ function overmsg(win) { // end of round message
 		if (!p.ai && win) return [win == p ? "YOU ADVANCE" : "YOU ARE ELIMINATED", win == p ? "next match starting soon  (Space: now)" : "the tournament goes on  (Space: continue)"];
 		return [win ? `${win.name} ADVANCES` : "DRAW - REMATCH", "next match starting soon  (Space: now)"];
 	}
+	if (m.id == "solo") return ["GAME OVER", sub];
 	if (!win) return ["DRAW", sub];
 	if (m.id == "duel") return [win == p ? "YOU WIN" : "YOU LOSE", sub];
 	if (m.id == "cvc") return [win == gs[0] ? "LEFT CPU WINS" : "RIGHT CPU WINS", sub];
@@ -2005,7 +2009,8 @@ function render(time) { // render board
 				if (!o.dead) {view = o; break;}
 			}
 		}
-		if (alive.length <= 1) { // round just ended
+		const solo = modes[setup.mode].id == "solo";
+		if (solo ? p.dead : alive.length <= 1) { // round just ended
 			over = performance.now();
 			stopMusic();
 			if (alive.length == 1) alive[0].place = 1;
@@ -2062,7 +2067,7 @@ function render(time) { // render board
 			if (tour.byes.length) extra.push(`Bye: ${tour.byes.map(e => e.name).join(", ")}`);
 		}
 		ctx.font = "bold 32px Kanchenjunga";
-		ctx.fillText(tour ? "TOURNAMENT" : bots.length > 1 ? "CPU VS CPU" : "VS CPU", mid, ch - brh + 40);
+		ctx.fillText(tour ? "TOURNAMENT" : modes[setup.mode].id == "solo" ? "SINGLEPLAYER" : bots.length > 1 ? "CPU VS CPU" : "VS CPU", mid, ch - brh + 40);
 		ctx.font = "16px Kanchenjunga";
 		extra.forEach((t, i) => ctx.fillText(t, mid, ch - brh + 68 + i * 22));
 		const y0 = ch - brh + 80 + extra.length * 22 + (extra.length ? 10 : 0);
@@ -2081,9 +2086,9 @@ function render(time) { // render board
 		const m = modes[setup.mode];
 		const alive = gs.filter(g => !g.dead).length;
 		ctx.font = "bold 20px Kanchenjunga";
-		ctx.fillText(`${m.name.toUpperCase()}   ${alive} of ${gs.length} alive   target: ${setup.target == "even" ? "evenly spread" : "highest stack"}`, cw / 2, 24);
+		ctx.fillText(m.id == "solo" ? "SINGLEPLAYER" : `${m.name.toUpperCase()}   ${alive} of ${gs.length} alive   target: ${setup.target == "even" ? "evenly spread" : "highest stack"}`, cw / 2, 24);
 		ctx.font = "15px Kanchenjunga";
-		ctx.fillText(`1-0 skill   - = speed (Shift: ±1)   ${keylabel(keys.cpu)} switch cpu (> marks it)   R restart   M menu${setup.spinall ? "   everything is a spin" : ""}`, cw / 2, ch - 8);
+		ctx.fillText(m.id == "solo" ? "R restart   M menu" : `1-0 skill   - = speed (Shift: ±1)   ${keylabel(keys.cpu)} switch cpu (> marks it)   R restart   M menu${setup.spinall ? "   everything is a spin" : ""}`, cw / 2, ch - 8);
 		for (const g of gs) {
 			const lv = g.ai ? levels[g.cfg.level] : null;
 			ctx.globalAlpha = g.dead ? 0.5 : 1;
@@ -2447,7 +2452,8 @@ function render(time) { // render board
 	{id: "cvc", name: "CPU vs CPU", human: false},
 	{id: "arena", name: "You vs CPUs", human: true, min: 2, max: 7, label: "Opponents"},
 	{id: "brawl", name: "CPU brawl", human: false, min: 2, max: 8, label: "CPUs"},
-	{id: "tourney", name: "Tournament", human: false, min: 2, max: 64, label: "CPUs"}
+	{id: "tourney", name: "Tournament", human: false, min: 2, max: 64, label: "CPUs"},
+	{id: "solo", name: "Singleplayer", human: true}
 ];
 const setup = {mode: 0, target: "even", counts: {arena: 3, brawl: 4, tourney: 16}, w: bw, h: bh, spinall: false, forceAllBoards: false, comboAssist: false, trainer: false, pieces: Object.fromEntries(names.map(n => [n, true])), cpus: Array.from({length: 8}, () => ({level: 0, pps: levels[0].pps}))};
 let gs = []; // every board in play
