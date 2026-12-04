@@ -1154,8 +1154,8 @@ function place(g) { // place down piece
       function boardRows(g) {
       	return g.board.map(r => r.reduce((m, c, x) => c ? m | 1 << x : m, 0));
       }
-      function aiPps(g) { // survival mode accelerates up to 75% without changing the selected base speed
-      	return g.cfg.pps * (1 + 1.00 * stackPressure(boardRows(g))) * cpuSlow(g);
+      function aiPps(g) { // survival mode accelerates up to 100% without changing the selected base speed
+      	return g.cfg.pps * (1 + 1.00 * stackPressure(boardRows(g)));
       }
       function setupPotential(rows, nextName=null) { // value setups that the upcoming piece can actually use
       	const key = (nextName || "-") + ":" + rows.join(",");
@@ -1443,7 +1443,7 @@ function place(g) { // place down piece
       		return;
       	}
       	const again = g.plan[0] == input && (input == "left" || input == "right" || input == "down");
-      	g.next = time + (again ? Math.min(30, g.step) : g.step) * (0.85 + Math.random() * 0.3) / cpuSlow(g);
+      	g.next = time + (again ? Math.min(30, g.step) : g.step) * (0.85 + Math.random() * 0.3);
       }
       function tick(g, time) { // gravity
       	if (time - g.last > 1000 / gravity) {
@@ -2273,9 +2273,6 @@ function render(time) { // render board
       	const sz = 5 + 4 * Math.min(1.5, g.u || 1);
       	confettiAt(x, y, popFill(q, 0), Math.round(Math.min(70, 12 + c * 3) * k), {speed: 520 + c * 12, spread: Math.PI * 1.1, size: sz, wide: 40});
       	if (perfect) confettiAt(x, y + 20, "#ffffff", Math.round(50 * k), {speed: 650, spread: Math.PI * 1.6, size: sz + 1}); // PERFECT CLEAR text is white
-      }
-      function cpuSlow(g) { // cpus play slower while their board shakes, easing back as the shake dies
-      	return 1 - 0.5 * clamp01(g.shake / 0.06);
       }
       const fxcfg = {
       	bounceBase: 0.12, // board bounciness
