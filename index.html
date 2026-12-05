@@ -1,6 +1,12 @@
 <html>
   <head>
     <title>4-WIDE MANIA</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="Based on the classic you know and love, but with a special twist! Play against a computer of varying difficulty, or watch two computers duke it out!">
+    <link rel="canonical" href="https://4widemania.github.io">
+    <meta property="og:title" content="4-WIDE MANIA">
+    <meta property="og:description" content="Based on the classic you know and love, but with a special twist! Play against a computer of varying difficulty, or watch two computers duke it out!">
+    <meta property="og:image" content="/og.png">
     <style>
       html::-webkit-scrollbar {display: none;}
       html, body {
@@ -861,7 +867,6 @@ function lost(g) { // can't continue the combo and garbage tops you out wherever
 	});
 }
 function place(g) { // place down piece
-      	if (Date.now() < g.grace) return;
       	const spin = spinCheck(g, g.curr.name, g.curr.matrix, g.curr.x, g.curr.y, g.rotated);
       	const cells = [];
       	for (let row = 0; row < g.curr.matrix.length; row++) {
@@ -889,7 +894,6 @@ function place(g) { // place down piece
       	g.hold = true;
       	g.lockat = 0;
       	g.resets = 15;
-      	g.grace = g.ai ? 0 : Date.now() + 90;
       	const lines = clear(g, spin);
       	if (lines == 0) garbage(g);
       	else g.lc = [];
@@ -899,8 +903,7 @@ function place(g) { // place down piece
       }
       function move(g, dx, dy, kick=false) { // move piece
       	if (collision(g, g.curr.matrix, g.curr.x + dx, g.curr.y + dy) && !kick) {
-      		lock(g);
-      		return false;
+      		return false; // a blocked move doesn't use up a lock reset
       	}
       	g.curr.x += dx;
       	g.curr.y += dy;
@@ -1452,7 +1455,10 @@ function place(g) { // place down piece
       	}
       	if (collision(g, g.curr.matrix, g.curr.x, g.curr.y + 1)) {
       		if (!g.lockat) g.lockat = time + 500;
-      		if (time >= g.lockat) place(g);
+      		if (time >= g.lockat) {
+      			place(g);
+      			if (!g.ai) g.grace = Date.now() + 90; // the piece locked by itself: a late hard drop shouldn't hit the next one
+      		}
       	} else {
       		g.lockat = 0;
       	}
@@ -2473,8 +2479,8 @@ let frameId = 0;
       const defaultKeys = {left: "ArrowLeft", right: "ArrowRight", soft: "ArrowDown", hard: " ", cw: "ArrowUp", ccw: "z", flip: "a", hold: "c", morph: "x", cpu: "Tab", explain: "j"};
       const keyNames = {left: "Move left", right: "Move right", soft: "Soft drop", hard: "Hard drop", cw: "Rotate CW", ccw: "Rotate CCW", flip: "Rotate 180", hold: "Hold", morph: "Toggle U / UL", cpu: "Switch CPU", explain: "Explain trainer move"};
       const keyOrder = Object.keys(defaultKeys);
-      const defaultHandling = {das: 7, arr: 1, dcd: 0, sdf: 60};
-      const handlingInfo = [{key: "das", label: "DAS", max: 20}, {key: "arr", label: "ARR", max: 15}, {key: "dcd", label: "DCD", max: 15}, {key: "sdf", label: "SDF"}];
+      const defaultHandling = {das: 7, arr: 1, dcd: 0, sdf: 60, dascancel: true, softfirst: false, safelock: true};
+      const handlingInfo = [{key: "das", label: "DAS", max: 20}, {key: "arr", label: "ARR", max: 15}, {key: "dcd", label: "DCD", max: 20}, {key: "sdf", label: "SDF"}, {key: "dascancel", label: "Reset DAS on direction change", bool: true}, {key: "softfirst", label: "Soft drop before sideways movement", bool: true}, {key: "safelock", label: "Block accidental hard drops", bool: true}];
       let keys = {...defaultKeys};
       let handling = {...defaultHandling};
       let inp = newinp();
@@ -2482,7 +2488,7 @@ let frameId = 0;
       let binding = null;
       let bindmsg = "";
       function newinp() { // input state
-      	return {order: [], dir: 0, next: 0, dcd: 0, soft: false, acc: 0, t: 0};
+      	return {order: [], since: {}, dir: 0, next: 0, dcd: 0, soft: false, acc: 0, t: 0};
       }
       function norm(key) { // normalize key names
       	return key.length == 1 ? key.toLowerCase() : key;
@@ -2524,13 +2530,15 @@ let frameId = 0;
       				if (h.key == "sdf") {
       					if (v == "inf") handling.sdf = Infinity;
       					else if (Number.isFinite(v)) handling.sdf = Math.min(SDF_MAX, Math.max(1, Math.round(v)));
-      				} else if (Number.isFinite(v)) handling[h.key] = Math.min(h.max, Math.max(0, Math.round(v)));
+      				} else if (h.bool) {
+      					if (typeof v == "boolean") handling[h.key] = v;
+      				} else if (Number.isFinite(v)) handling[h.key] = Math.min(h.max, Math.max(0, Math.round(v * 10) / 10));
       			}
       		}
       	} catch (e) {}
       }
       loadctl();
-      const SETTINGS_VERSION = 2; // bump when settings change; players are asked to review them
+      const SETTINGS_VERSION = 3; // bump when settings change; players are asked to review them
       let settingsSeen = NaN;
       try {settingsSeen = Number(localStorage.getItem("4wide-settings-ver"));} catch (e) {}
       function settingsStale() { // saved settings version doesn't match the code
@@ -2631,6 +2639,7 @@ let frameId = 0;
       function dirpress(dir, now) { // left/right pressed
       	inp.order = inp.order.filter(d => d != dir);
       	inp.order.push(dir);
+      	inp.since[dir] = now;
       	inp.dir = dir;
       	move(p, dir, 0);
       	inp.next = now + handling.das * FRAME + (handling.das == 0 ? handling.arr * FRAME : 0);
@@ -2639,7 +2648,8 @@ let frameId = 0;
       	inp.order = inp.order.filter(d => d != dir);
       	if (inp.dir != dir) return;
       	inp.dir = inp.order.length ? inp.order[inp.order.length - 1] : 0;
-      	inp.next = now + handling.das * FRAME;
+      	// going back to a key that's still held: either charge again, or keep the charge it already built
+      	inp.next = handling.dascancel ? now + handling.das * FRAME : Math.max(now, (inp.since[inp.dir] || now) + handling.das * FRAME);
       }
       function softstep() { // soft drop one cell
       	if (!collision(p, p.curr.matrix, p.curr.x, p.curr.y + 1)) move(p, 0, 1);
@@ -2652,36 +2662,38 @@ let frameId = 0;
       	} else softstep();
       }
       function inputstep(now) { // das, arr, dcd and sdf
-      	const dt = inp.t ? Math.min(100, now - inp.t) : 0;
+      	const dt = inp.t ? Math.max(0, Math.min(100, now - inp.t)) : 0;
       	inp.t = now;
-      	if (inp.dir) {
-      		if (now < inp.dcd) inp.next = Math.max(inp.next, inp.dcd);
-      		const arrms = handling.arr * FRAME;
-      		if (now >= inp.next) {
-      			if (arrms == 0) {
-      				while (!collision(p, p.curr.matrix, p.curr.x + inp.dir, p.curr.y)) move(p, inp.dir, 0);
-      				inp.next = now;
-      			} else {
-      				let n = 0;
-      				while (now >= inp.next && n < 40) {
-      					move(p, inp.dir, 0);
-      					inp.next += arrms;
-      					n++;
-      				}
-      				if (n == 40) inp.next = now + arrms;
-      			}
+      	if (handling.softfirst) {softmove(dt); sidemove(now);}
+      	else {sidemove(now); softmove(dt);}
+      }
+      function sidemove(now) { // held left/right
+      	if (!inp.dir) return;
+      	if (now < inp.dcd) {inp.next = Math.max(inp.next, inp.dcd); return;}
+      	if (now < inp.next) return;
+      	const arrms = handling.arr * FRAME;
+      	if (arrms == 0) {
+      		while (move(p, inp.dir, 0));
+      		inp.next = now;
+      	} else {
+      		let n = 0;
+      		while (now >= inp.next && n < 40) {
+      			move(p, inp.dir, 0);
+      			inp.next += arrms;
+      			n++;
       		}
+      		if (n == 40) inp.next = now + arrms;
       	}
-      	if (inp.soft) {
-      		if (handling.sdf == Infinity) {
-      			while (!collision(p, p.curr.matrix, p.curr.x, p.curr.y + 1)) move(p, 0, 1);
-      		} else {
-      			inp.acc += dt * gravity * handling.sdf / 1000;
-      			while (inp.acc >= 1) {
-      				inp.acc -= 1;
-      				if (collision(p, p.curr.matrix, p.curr.x, p.curr.y + 1)) {inp.acc = 0; break;}
-      				move(p, 0, 1);
-      			}
+      }
+      function softmove(dt) { // held soft drop
+      	if (!inp.soft) return;
+      	if (handling.sdf == Infinity) {
+      		while (move(p, 0, 1));
+      	} else {
+      		inp.acc += dt * gravity * handling.sdf / 1000;
+      		while (inp.acc >= 1) {
+      			inp.acc -= 1;
+      			if (!move(p, 0, 1)) {inp.acc = 0; break;}
       		}
       	}
       }
@@ -2691,7 +2703,8 @@ let frameId = 0;
       function hlabel(h) { // handling value for display
       	if (h.key == "sdf") return handling.sdf == Infinity ? "infx" : `${handling.sdf}x`;
       	const f = handling[h.key];
-      	return `${f}F (${Math.round(f * FRAME)} ms)`;
+      	if (h.bool) return f ? "on" : "off";
+      	return `${f.toFixed(1)}F (${Math.round(f * FRAME)} ms)`;
       }
       function adjh(info, d) { // change a handling value
       	if (info.key == "sdf") {
@@ -2701,7 +2714,8 @@ let frameId = 0;
       			const v = handling.sdf + d;
       			handling.sdf = v > SDF_MAX ? Infinity : Math.max(1, v);
       		}
-      	} else handling[info.key] = Math.min(info.max, Math.max(0, handling[info.key] + d));
+      	} else if (info.bool) handling[info.key] = !handling[info.key];
+      	else handling[info.key] = Math.min(info.max, Math.max(0, Math.round((handling[info.key] + d * 0.1) * 10) / 10)); // 0.1 frame steps
       }
       function drawcontrols(cw, ch) { // draw controls screen
       	canvas.width = cw;
@@ -2732,7 +2746,7 @@ let frameId = 0;
       	});
       	ctx.fillStyle = "#bdb7ff";
       	ctx.font = "14px Kanchenjunga";
-      	ctx.fillText("Up/Down  select     Left/Right  change (Shift: ±5)     Enter  rebind     Esc  back", cw / 2, ch - 62);
+      	ctx.fillText("Up/Down  select     Left/Right  change (Shift: ±1F, SDF ±5)     Enter  rebind     Esc  back", cw / 2, ch - 62);
       	if (bindmsg) {
       		ctx.fillStyle = "#ff8888";
       		ctx.fillText(bindmsg, cw / 2, ch - 18);
@@ -2759,7 +2773,7 @@ let frameId = 0;
       	else if (event.key == "ArrowDown") csel = (csel + 1) % rs.length;
       	else if (event.key == "Escape") screen = "settings";
       	else if ((event.key == "ArrowLeft" || event.key == "ArrowRight") && row.type == "h") {
-      		adjh(row.info, (event.key == "ArrowLeft" ? -1 : 1) * (event.shiftKey ? 5 : 1));
+      		adjh(row.info, (event.key == "ArrowLeft" ? -1 : 1) * (event.shiftKey ? (row.info.key == "sdf" ? 5 : 10) : 1));
       		savectl();
       	} else if (event.key == "Enter" || event.key == " ") {
       		if (row.type == "key") {binding = row.action; bindmsg = "";}
@@ -2857,20 +2871,23 @@ let frameId = 0;
 	if (p.ai || p.dead || over) return;
 	const act = actionof(event.key);
 	const now = performance.now();
+	inputstep(now); // catch up on held movement first, so it never lags a frame behind
 	if (act == "left") dirpress(-1, now);
 	else if (act == "right") dirpress(1, now);
 	else if (act == "soft") softpress();
-	else if (act == "hard") drop(p);
+	else if (act == "hard") {if (!handling.safelock || Date.now() >= p.grace) drop(p);}
 	else if (act == "cw") rotatep(p, "cw");
 	else if (act == "ccw") rotatep(p, "ccw");
 	else if (act == "flip") rotatep(p, "180");
 	else if (act == "morph") morph(p);
 	else if (act == "hold" && p.hold) swap(p);
+	if (!p.dead) inputstep(performance.now()); // fresh time, so a 0F DCD does not delay it; held keys act at once on a new, rotated or held piece
 };
       window.onkeyup = (event) => {
       	delete pres[event.key];
       	const act = actionof(event.key);
       	const now = performance.now();
+      	if (screen == "play" && !over && !expl && p && !p.ai && !p.dead) inputstep(now);
       	if (act == "left") drelease(-1, now);
       	else if (act == "right") drelease(1, now);
       	else if (act == "soft") inp.soft = false;
