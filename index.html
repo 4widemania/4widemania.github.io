@@ -55,6 +55,7 @@
       const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
       const ctx2 = new (window.AudioContext || window.webkitAudioContext)();
       const sounds = {};
+      let b2bFlights = [];
       async function load(name, file) { // load sound
       	const response = await fetch(`https://scratchy2.github.io/prototypestudios/assets/${file}?t=${Date.now()}`);
       	if (!response.ok) throw new Error(`failed to load ${name}: ${response.status}`);
@@ -182,6 +183,13 @@
 			load("A15linesSpin", "4_15LINES_SPIN.mp3"),
 			load("A24linesSpin", "4_24LINES_SPIN.mp3"),
 			load("A50linesSpin", "4_50LINES_SPIN.mp3"),
+			load("A1linesB2B", "4_1LINES_B2B.mp3"),
+			load("A2linesB2B", "4_2LINES_B2B.mp3"),
+			load("A4linesB2B", "4_4LINES_B2B.mp3"),
+			load("A8linesB2B", "4_8LINES_B2B.mp3"),
+			load("A15linesB2B", "4_15LINES_B2B.mp3"),
+			load("A24linesB2B", "4_24LINES_B2B.mp3"),
+			load("A50linesB2B", "4_50LINES_B2B.mp3"),
 			load("Aplace", "4_place.wav"),
 			load("Ab2b", "4_b2b.mp3"),
 			load("Acombo", "4_combo.wav"),
@@ -256,6 +264,7 @@ function setgames(defs) { // create the boards for a round
 	tuned = gs.find(g => g.ai) || gs[0];
 	view = p.ai ? null : p; // the board shown large
 	confetti = [];
+	b2bFlights = [];
 	expl = null;
 	celebrateFor = 0;
 	unrated = false;
@@ -346,10 +355,12 @@ function stackh(g) { // height of a board's stack
 	const top = g.board.findIndex(r => r.some(c => c != null));
 	return top < 0 ? 0 : bh - top;
 }
-function recv(o, n, hole) { // a board receives garbage: it shakes now, while the garbage is still pending
-	o.pending.push({n: n, hole: hole});
-	hit(o, n);
+function recv(o, n, hole, b2b=0, from=null) { // receive normal and B2B garbage
+	const total = n + b2b;
+	if (total > 0) o.pending.push({n: total, hole: hole});
+	if (n > 0) hit(o, n);
 	o.inAt = performance.now();
+	if (b2b > 0 && from) b2bFlights.push({from: from, to: o, n: b2b, born: performance.now(), duration: 720});
 }
 const MERCY_AFTER = 90000; // mercy rule only kicks in once the match is this old (ms)
 const MERCY_RATIO = 5; // lose when garbage piled up >= this many times what you've sent
@@ -368,11 +379,13 @@ function mercyCheck(g, now) { // too much garbage to ever recover from: automati
 	g.pop = {n: 0, mercy: true, perfect: false, born: now, ox: 0, oy: 0.4, rot: (Math.random() - 0.5) * 0.3, hue: 0, acc: 0};
 	popBurst(g, g.pop, 20, false);
 }
-function send(g, n) { // route garbage to the other boards
+function send(g, n, b2b=0) {
+	const total = n + b2b;
+	if (total <= 0) return;
 	const fs = gs.filter(o => o !== g && !o.dead);
 	if (fs.length == 0) return;
 	const hole = () => Math.floor(Math.random() * bw);
-	if (setup.target == "high" && fs.length > 1) { // everything to the tallest stack
+	if (setup.target == "high" && fs.length > 1) {
 		let best = [];
 		let hi = -1;
 		for (const o of fs) {
@@ -380,17 +393,22 @@ function send(g, n) { // route garbage to the other boards
 			if (h > hi) {hi = h; best = [o];}
 			else if (h == hi) best.push(o);
 		}
-		recv(best[Math.floor(Math.random() * best.length)], n, hole());
+		for (const o of best) recv(o, n, hole(), b2b, g);
 		return;
 	}
-	const each = Math.floor(n / fs.length); // spread evenly, leftovers go to random boards
-	const extra = n % fs.length;
+	const each = Math.floor(total / fs.length);
+	const extra = total % fs.length;
+	let normalLeft = n;
 	shuffle(fs.slice()).forEach((o, i) => {
 		const k = each + (i < extra ? 1 : 0);
-		if (k > 0) recv(o, k, hole());
+		if (k <= 0) return;
+		const normal = Math.min(k, normalLeft);
+		const bonus = k - normal;
+		normalLeft -= normal;
+		recv(o, normal, hole(), bonus, g);
 	});
 }
-      function setlevel(cfg, i) { // set ai level
+function setlevel(cfg, i) { // set ai level
       	cfg.level = Math.min(levels.length - 1, Math.max(0, i));
       	cfg.pps = levels[cfg.level].pps;
       }
@@ -517,25 +535,31 @@ function send(g, n) { // route garbage to the other boards
       	const lines = c;
       	burst(g, gone, lines);
       	g.combo += 1;
-      	if (spin) { // back-to-back: a spin clear raises it, a non-spin clear resets it
-      		g.b2b += 1;
-      		b2bSound(g.b2b, g.vol); // +1 semitone per B2B above 1
-      	} else g.b2b = 0;
-      	c = power(lines, g.combo, spin);
-      	const perfect = g.board.every(r => r.every(cell => cell == null));
-      	g.pcsave = perfect;
-      	if (perfect) c *= 2;
-      	g.surge += c;
-      	g.sent += c;
-      	const pitch = 2 ** (Math.min(g.combo - 2, 24) / 24); // +0.5 semitones per combo, capped at +12
-      	if (g.combo > 1) sound("Acombo", pitch, ctx2.currentTime, g.vol);
-      	const left = cancel(g, c);
-      	if (left > 0) send(g, left);
-      	const sfx = c < 2 ? "A1lines" : c < 4 ? "A2lines" : c < 8 ? "A4lines" : c < 15 ? "A8lines" : c < 24 ? "A15lines" : c < 50 ? "A24lines" : "A50lines";
-      	sound(sfx + (spin ? "Spin" : ""), 1, ctx2.currentTime, g.vol);
-      	if (perfect) sound("Aclear", 1, ctx2.currentTime, g.vol);
-      	if (c > 0) g.pop = {n: c, perfect: perfect, born: performance.now(), ox: -100 + Math.random() * 60, oy: 0.3 + Math.random() * 0.45, rot: (Math.random() - 0.5) * 0.4, hue: Math.floor(Math.random() * 360), acc: 0}; if (c > 0) popBurst(g, g.pop, c, perfect);
-      	return lines;
+      	let b2bBonus = 0;
+      if (spin || lines >= 4) {
+      	g.b2b += 1;
+      	b2bSound(g.b2b, g.vol);
+      } else {
+      	b2bBonus = Math.max(0, g.b2b - 1);
+      	g.b2b = 0;
+      }
+      c = power(lines, g.combo, spin);
+      const perfect = g.board.every(r => r.every(cell => cell == null));
+      g.pcsave = perfect;
+      if (perfect) c *= 2;
+      const totalAttack = c + b2bBonus;
+      g.surge += totalAttack;
+      g.sent += totalAttack;
+      const pitch = 2 ** (Math.min(g.combo - 2, 24) / 24);
+      if (g.combo > 1) sound("Acombo", pitch, ctx2.currentTime, g.vol);
+      const normalLeft = cancel(g, c);
+      const b2bLeft = cancel(g, b2bBonus);
+      if (normalLeft + b2bLeft > 0) send(g, normalLeft, b2bLeft);
+      const sfx = c < 2 ? "A1lines" : c < 4 ? "A2lines" : c < 8 ? "A4lines" : c < 15 ? "A8lines" : c < 24 ? "A15lines" : c < 50 ? "A24lines" : "A50lines";
+      sound(sfx + (spin ? "Spin" : ""), 1, ctx2.currentTime, g.vol);
+      if (perfect) sound("Aclear", 1, ctx2.currentTime, g.vol);
+      if (totalAttack > 0) g.pop = {n: totalAttack, perfect: perfect, born: performance.now(), ox: -100 + Math.random() * 60, oy: 0.3 + Math.random() * 0.45, rot: (Math.random() - 0.5) * 0.4, hue: Math.floor(Math.random() * 360), acc: 0}; if (totalAttack > 0) popBurst(g, g.pop, totalAttack, perfect);
+      return lines;
       }
       function assistOn(g) { // infinite combo assist: human boards, width 4 only
       	return !g.ai && bw == 4 && setup.comboAssist;
@@ -1467,8 +1491,8 @@ function place(g) { // place down piece
       function bounce(g, lines) { // bounciness from pieces
       	g.by = Math.max(g.by, Math.min(fxcfg.bounceMax, fxcfg.bounceBase + fxcfg.bounceLine * lines));
       }
-      function hit(g, n) { // shake from garbage
-      	g.shake = Math.min(fxcfg.shakeMax, g.shake + fxcfg.shakeMax * (1 - Math.exp(-n / fxcfg.shakeScale)));
+      function hit(g, n, multiplier=1) {
+      	g.shake = Math.min(fxcfg.shakeMax, g.shake + multiplier * fxcfg.shakeMax * (1 - Math.exp(-n / fxcfg.shakeScale)));
       }
       function burst(g, gone, lines) { // create particles
       	const boost = 1 + 0.2 * Math.min(lines, 4);
@@ -1975,6 +1999,88 @@ function overmsg(win) { // end of round message
 	if (m.id == "arena") return [win == p ? "YOU WIN" : `${win.name} WINS`, (win == p ? "" : `you placed #${p.place}   `) + sub];
 	return [`${win.name} WINS`, sub];
 }
+function b2bSoundFor(n) {
+	return n < 2 ? "A1linesB2B" : n < 4 ? "A2linesB2B" : n < 8 ? "A4linesB2B" : n < 15 ? "A8linesB2B" : n < 24 ? "A15linesB2B" : n < 50 ? "A24linesB2B" : "A50linesB2B";
+}
+function drawB2BFlights(now) {
+	const keep = [];
+	for (const f of b2bFlights) {
+		const t = Math.max(0, Math.min(1, (now - f.born) / f.duration));
+		const e = t * t;
+		const x0 = f.from.left + bw * f.from.size / 2;
+		const y0 = f.from.top + bh * f.from.size / 2;
+		const x1 = f.to.left + bw * f.to.size / 2;
+		const y1 = f.to.top + bh * f.to.size / 2;
+		const x = x0 + (x1 - x0) * e;
+		const y = y0 + (y1 - y0) * e - Math.sin(Math.PI * t) * Math.min(70, Math.hypot(x1 - x0, y1 - y0) * 0.12);
+		if (t >= 1) {
+			if (!f.to.dead) {
+				hit(f.to, f.n, 3);
+				sound(b2bSoundFor(f.n), 1, ctx2.currentTime, 2.5);
+			}
+			continue;
+		}
+		keep.push(f);
+		const size = (48 + Math.min(104, Math.sqrt(f.n) * 18)) * (0.88 + 0.12 * Math.sin(Math.PI * t));
+		ctx.save();
+		ctx.translate(x, y);
+		ctx.textAlign = "center";
+		ctx.textBaseline = "middle";
+		// A hot central flash, with stars continuously bursting outward (no orbit/ring).
+		ctx.globalAlpha = 0.24;
+		ctx.shadowColor = "#ffe600";
+		ctx.shadowBlur = 100 + size * 2.4;
+		ctx.fillStyle = "#fff36a";
+		ctx.beginPath();
+		ctx.arc(0, 0, size * 0.34, 0, Math.PI * 2);
+		ctx.fill();
+		ctx.globalAlpha = 1;
+		for (let i = 0; i < 34; i++) {
+			const cycle = 520;
+			const phase = ((now / cycle + i / 34) % 1);
+			const a = i * 2.399963 + Math.sin(i * 17.13) * 0.32;
+			const travel = 0.12 + phase * 1.85;
+			const sx = Math.cos(a) * size * travel;
+			const sy = Math.sin(a) * size * travel;
+			const starSize = (7 + (i % 5) * 2.4) * (0.55 + Math.min(1, f.n / 12) * 0.9);
+			ctx.save();
+			ctx.globalAlpha = Math.pow(1 - phase, 0.7);
+			ctx.translate(sx, sy);
+			ctx.rotate(a + phase * 1.8);
+			// Layered bloom: a broad golden haze plus a tight, hot yellow core.
+			ctx.shadowColor = "#ffdc00";
+			ctx.shadowBlur = 58 + starSize * 5.5;
+			ctx.strokeStyle = "rgba(255,245,100,0.85)";
+			ctx.lineWidth = Math.max(2, starSize * 0.22);
+			ctx.beginPath();
+			ctx.moveTo(-starSize * 2.3, 0);
+			ctx.lineTo(-starSize * 0.55, 0);
+			ctx.stroke();
+			ctx.font = `900 ${starSize * 2}px sans-serif`;
+			ctx.textAlign = "center";
+			ctx.textBaseline = "middle";
+			ctx.fillStyle = i % 4 === 0 ? "#ffffff" : "#fff36a";
+			ctx.fillText("★", 0, 0);
+			// A second, sharper glow makes each star pop through the bloom.
+			ctx.shadowColor = "#fff36a";
+			ctx.shadowBlur = 18 + starSize * 2.2;
+			ctx.fillText("★", 0, 0);
+			ctx.restore();
+		}
+		ctx.shadowColor = "#ffe600";
+		ctx.shadowBlur = 85 + size * 1.8;
+		ctx.lineJoin = "round";
+		ctx.lineWidth = Math.max(7, size * 0.17);
+		ctx.strokeStyle = "#ffe600";
+		ctx.font = `900 ${size}px Kanchenjunga, sans-serif`;
+		ctx.strokeText(String(f.n), 0, 1);
+		ctx.shadowBlur = 24;
+		ctx.fillStyle = "#050505";
+		ctx.fillText(String(f.n), 0, 1);
+		ctx.restore();
+	}
+	b2bFlights = keep;
+}
 function render(time) { // render board
 	ctx.globalAlpha = 1;
 	updateRatingBox();
@@ -2042,6 +2148,7 @@ function render(time) { // render board
 	} else {
 		for (const g of gs) draw(g);
 	}
+	drawB2BFlights(performance.now());
 	{ // match stopwatch, top right; freezes when the round ends
 		const el = Math.max(0, ((over || (expl ? expl.at : performance.now())) - gs[0].startT) / 1000);
 		const mm = Math.floor(el / 60);
