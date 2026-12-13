@@ -51,11 +51,13 @@
   <body>
     <canvas id="game"></canvas>
     <div id="ratingbox"></div>
+    <div id="flashbang" style="position:fixed;inset:0;background:#fff;opacity:0;pointer-events:none;z-index:2147483647"></div>
     <script>
       const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
       const ctx2 = new (window.AudioContext || window.webkitAudioContext)();
       const sounds = {};
       let b2bFlights = [];
+let lightningFlights = [];
       async function load(name, file) { // load sound
       	const response = await fetch(`https://scratchy2.github.io/prototypestudios/assets/${file}?t=${Date.now()}`);
       	if (!response.ok) throw new Error(`failed to load ${name}: ${response.status}`);
@@ -129,16 +131,15 @@
 		}
 		return res;
 	}
-	function b2bPrep(semi) { // pitch-shifted copy of the b2b sound with its original length, made once and cached
+	function b2bPrep(semi) { // pitch-shifted copy with time compensation, cached so each pitch is processed only once
 		const key = "Ab2b" + semi;
 		if (!sounds[key] && sounds.Ab2b) sounds[key] = semi == 0 ? sounds.Ab2b : wsola(sounds.Ab2b, 2 ** (semi / 12));
 		return key;
 	}
-	function b2bSound(n, vol) { // play the b2b sound: +1 semitone per b2b above 1, same duration at every pitch
-		const semi = Math.max(0, n - 1);
+	function b2bSound(n, vol) { // rise by one semitone per B2B, preserving the original sound length
+		const semi = Math.min(24, Math.max(0, n - 1)); // cap at +2 octaves
 		const key = b2bPrep(semi);
 		sound(key, 2 ** (semi / 12), ctx2.currentTime, vol);
-		setTimeout(() => {for (let k = 1; k <= 3; k++) b2bPrep(semi + k);}, 0); // get the next few ready ahead of time
 	}
 	  let musicSource = null;
 		let musicPending = false;
@@ -197,7 +198,10 @@
 			load("Awin", "4_win.mp3"),
 			load("Alose", "4_lose.mp3"),
 			load("Adie", "4_die.mp3"),
-			load("Amusic", "4_music.mp3")
+			load("Amusic", "4_music.mp3"),
+			load("Alightning", "4_LIGHTNING.mp3"),
+			load("Asuccess", "4_SUCCESS.mp3"),
+			load("Aattack", "attack.mp3")
     ])})();
 		function aic(bot) { // create game
 			return {
@@ -247,10 +251,13 @@
 				labelY: 0,
 				startT: 0,
 				hist: [], hint: null, hintKey: "",
-				rate: 0
+				rate: 0,
+				bolt: null, b2bIn: 0, boltSent: 0, boltPct: 20, boltRecv: 0, boltHud: null,
+				down: false, placed: 0, lastPlaceAt: 0, ppsNow: 0, planAtk: 0, holdT: 0, heldMs: 0, holdDebt: false, read: null, readAt: 0
 			};
 		}
 function setgames(defs) { // create the boards for a round
+	stopBolts();
 	const nc = defs.filter(d => d.cfg).length;
 	gs = defs.map(d => {
 		const g = aic(!!d.cfg);
@@ -260,11 +267,17 @@ function setgames(defs) { // create the boards for a round
 		if (d.cfg) g.vol = 0.5 / Math.sqrt(Math.max(1, nc - 1));
 		return g;
 	});
+	{ // fixed personality per cpu slot, from its name ("CPU 3" is always the same)
+		let k = 0;
+		for (const g of gs) if (g.ai) {const m = /(\d+)/.exec(g.name); g.pers = persFor(m ? +m[1] - 1 : k); k++;}
+	}
 	p = gs.find(g => !g.ai) || gs[0];
 	tuned = gs.find(g => g.ai) || gs[0];
 	view = p.ai ? null : p; // the board shown large
 	confetti = [];
 	b2bFlights = [];
+	lightningFlights = [];
+	surgeHits = [];
 	expl = null;
 	celebrateFor = 0;
 	unrated = false;
@@ -351,16 +364,183 @@ function tourSkip() { // decide the current match by cpu strength (never one you
 	const [a, b] = gs;
 	(simWinner(a, b) == a ? b : a).dead = true;
 }
+// ---- lightning strikes ----
+const BOLT_TIME = 60000; // ms to send enough lines
+const BOLT_TRIGGER = 200; // B2B lines received since the last lightning
+let bolts = []; // lightnings running right now
+function boltFocus() { // the board you're focusing on (the marked cpu when nothing is shown large)
+	return view || tuned;
+}
+function boltHeard(g) { // only your own lightning and the focused board's make noise or flash
+	return g === boltFocus() || (!!p && !p.ai && g === p);
+}
+function boltReceive(g, n) {
+	if (n <= 0) return;
+	if (g.bolt) {
+		g.bolt.need += n; // incoming garbage becomes extra lightning work
+		return;
+	}
+	const before = Math.ceil(g.boltRecv / 2);
+	g.boltRecv += n;
+	const after = Math.ceil(g.boltRecv / 2);
+	if (g.bolt) g.bolt.need += after - before;
+}
+function startBolt(g) {
+	const sent = g.sent - g.boltSent; // lines sent since the last lightning ended
+	g.pending = []; // lightning clears all queued garbage
+	g.inAt = 0;
+	g.bolt = {g: g, at: performance.now(), base: g.sent, need: Math.max(1, Math.ceil(sent * g.boltPct / 100) + Math.ceil(g.boltRecv / 2)), src: null, gain: null};
+	g.boltHud = {text: "", at: 0, glide: 0};
+	bolts.push(g.bolt);
+	syncBolts();
+}
+function stopBoltSound(b) {
+	if (!b.src) return;
+	try {b.src.stop();} catch (e) {}
+	b.src.disconnect();
+	b.gain.disconnect();
+	b.src = b.gain = null;
+}
+function endBolt(g) { // take the lightning away and start counting toward the next one
+	if (!g.bolt) return;
+	stopBoltSound(g.bolt);
+	bolts = bolts.filter(b => b !== g.bolt);
+	g.bolt = null;
+	g.b2bIn = 0;
+	g.boltRecv = 0;
+	g.boltSent = g.sent;
+}
+function stopBolts() {
+	for (const b of bolts.slice()) endBolt(b.g);
+}
+function passBolt(g) { // enough lines sent
+	const lightningLines = Math.max(0, g.sent - g.bolt.base);
+	endBolt(g);
+	g.boltPct += 5;
+	const bonus = Math.floor(Math.pow(lightningLines, 0.75));
+	if (bonus > 0) {
+		send(g, bonus, 0, true);
+		if (boltHeard(g)) sound("Aattack", 1, ctx2.currentTime, g.vol);
+	}
+	if (boltHeard(g)) sound("Asuccess");
+}
+function strike(g) { // too slow: 999 garbage and death
+	const heard = boltHeard(g);
+	endBolt(g);
+	const hole = Math.floor(Math.random() * bw);
+	g.pending = [{n: 999, hole: hole}];
+	for (let i = 0; i < bh; i++) { // the garbage that fits fills the whole board
+		g.board.shift();
+		g.board.push(Array.from({length: bw}, (_, x) => x == hole ? null : trash));
+	}
+	g.lc = [];
+	g.inAt = performance.now();
+	g.dead = true;
+	if (heard) flashbang();
+}
+function flashbang() { // blinding white over the whole page, held, then slowly recovering
+	const el = document.getElementById("flashbang");
+	el.getAnimations().forEach(a => a.cancel());
+	el.animate([{opacity: 1, offset: 0}, {opacity: 1, offset: 0.3}, {opacity: 0.75, offset: 0.5}, {opacity: 0, offset: 1}], {duration: 3500, easing: "linear"});
+}
+function stepBolts(now) { // run out the clocks
+	for (const b of bolts.slice()) {
+		if (b.g.dead) endBolt(b.g);
+		else if (now - b.at >= BOLT_TIME) strike(b.g);
+	}
+}
+function syncBolts() { // every track keeps running in time, muted unless it's the one you should hear
+	if (!bolts.length) return;
+	if (screen != "play" || over) {stopBolts(); return;}
+	if (expl) {bolts.forEach(stopBoltSound); return;} // trainer pause
+	const mine = p && !p.ai && p.bolt;
+	const heard = mine || (boltFocus() && boltFocus().bolt);
+	for (const b of bolts) {
+		const buf = sounds.Alightning;
+		const offset = (performance.now() - b.at) / 1000;
+		if (!b.src && buf && offset < buf.duration) {
+			b.src = ctx2.createBufferSource();
+			b.gain = ctx2.createGain();
+			b.src.buffer = buf;
+			b.gain.gain.value = 0;
+			b.src.connect(b.gain);
+			b.gain.connect(ctx2.destination);
+			b.src.start(0, Math.max(0, offset));
+		}
+		if (b.gain) b.gain.gain.value = b === heard ? 2.4 : 0;
+	}
+}
+function drawBolt(g, now) { // lightning countdown, or progress toward the next lightning
+	const b = g.bolt;
+	const u = Math.max(0.45, g.u || 1);
+	const brh = bh * g.size;
+	const qs = Math.min(g.size * 0.7, brh / 20);
+	let x = g.left + bw * g.size + 20 * (g.u || 1);
+	if (appear.hold != "left") x += 4 * qs + 8 * u; // step past the queue and hold column
+	const bottom = g.top + brh;
+	const cx = x + 28 * u;
+	if (!b) {
+		if (g.dead) return;
+		const progress = Math.min(BOLT_TRIGGER, Math.max(0, g.b2bIn || 0));
+		ctx.save();
+		ctx.globalAlpha = 0.72;
+		ctx.textAlign = "center";
+		ctx.font = `900 ${Math.round(34 * u)}px Kanchenjunga, sans-serif`;
+		ctx.fillStyle = "#bdb7ff";
+		ctx.fillText(String(progress), cx, bottom - 20 * u);
+		ctx.font = `bold ${Math.round(15 * u)}px Kanchenjunga, sans-serif`;
+		ctx.fillStyle = "#85809f";
+		ctx.fillText(`/${BOLT_TRIGGER}`, cx, bottom);
+		ctx.restore();
+		return;
+	}
+	const left = Math.max(0, BOLT_TIME - ((expl ? expl.at : now) - b.at)) / 1000;
+	const tenths = left <= 10;
+	const text = tenths ? (Math.ceil(left * 10) / 10).toFixed(1) : String(Math.ceil(left));
+	const hud = g.boltHud;
+	if (text !== hud.text) {hud.text = text; hud.at = now; hud.glide = tenths ? 100 : 600;}
+	const t = clamp01((now - hud.at) / hud.glide);
+	const lift = 12 * (1 - t) * (1 - t); // snaps up 12px, glides back
+	const red = clamp01((60 - Math.ceil(left)) / 60);
+	const other = Math.round(255 * (1 - red));
+	ctx.save();
+	ctx.globalAlpha = 1;
+	ctx.beginPath(); // the bolt stays put
+	const top = bottom - 134 * u;
+	[[8, 0], [-18, 38], [-3, 38], [-14, 72], [20, 27], [4, 27], [19, 0]].forEach(([px, py], i) => ctx[i ? "lineTo" : "moveTo"](cx + px * u, top + py * u));
+	ctx.closePath();
+	ctx.shadowColor = "#ffd000";
+	ctx.shadowBlur = 16 * u;
+	ctx.fillStyle = "#ffe81f";
+	ctx.fill();
+	ctx.shadowBlur = 0;
+	ctx.textAlign = "center";
+	ctx.font = `900 ${Math.round(34 * u)}px Kanchenjunga, sans-serif`;
+	ctx.fillStyle = `rgb(255, ${other}, ${other})`;
+	ctx.fillText(text, cx, bottom - 20 * u - lift);
+	ctx.font = `bold ${Math.round(15 * u)}px Kanchenjunga, sans-serif`;
+	ctx.fillStyle = "#bdb7ff";
+	ctx.fillText(`${Math.min(g.sent - b.base, b.need)} / ${b.need}`, cx, bottom);
+	ctx.restore();
+}
 function stackh(g) { // height of a board's stack
 	const top = g.board.findIndex(r => r.some(c => c != null));
 	return top < 0 ? 0 : bh - top;
 }
-function recv(o, n, hole, b2b=0, from=null) { // receive normal and B2B garbage
-	const total = n + b2b;
-	if (total > 0) o.pending.push({n: total, hole: hole});
-	if (n > 0) hit(o, n);
-	o.inAt = performance.now();
-	if (b2b > 0 && from) b2bFlights.push({from: from, to: o, n: b2b, born: performance.now(), duration: 720});
+function recv(o, n, hole, b2b=0, from=null) { // receive normal garbage now; B2B surge only counts once it lands
+	const flying = b2b > 0 && from;
+	const now = performance.now();
+	const total = flying ? n : n + b2b;
+	const receivedNow = flying ? n : total;
+	if (o.bolt) {
+		if (receivedNow > 0) boltReceive(o, receivedNow);
+	} else {
+		if (total > 0) {o.pending.push({n: total, hole: hole}); o.inAt = now;}
+		if (n > 0) hit(o, n);
+		if (receivedNow > 0) boltReceive(o, receivedNow);
+	}
+	if (b2b > 0 && !flying) o.b2bIn += b2b;
+	if (flying) b2bFlights.push({from: from, to: o, n: b2b, hole: hole, born: now, duration: 640});
 }
 const MERCY_AFTER = 90000; // mercy rule only kicks in once the match is this old (ms)
 const MERCY_RATIO = 5; // lose when garbage piled up >= this many times what you've sent
@@ -379,7 +559,7 @@ function mercyCheck(g, now) { // too much garbage to ever recover from: automati
 	g.pop = {n: 0, mercy: true, perfect: false, born: now, ox: 0, oy: 0.4, rot: (Math.random() - 0.5) * 0.3, hue: 0, acc: 0};
 	popBurst(g, g.pop, 20, false);
 }
-function send(g, n, b2b=0) {
+function send(g, n, b2b=0, lightning=false) {
 	const total = n + b2b;
 	if (total <= 0) return;
 	const fs = gs.filter(o => o !== g && !o.dead);
@@ -393,7 +573,11 @@ function send(g, n, b2b=0) {
 			if (h > hi) {hi = h; best = [o];}
 			else if (h == hi) best.push(o);
 		}
-		for (const o of best) recv(o, n, hole(), b2b, g);
+		for (const o of best) {
+			const h = hole();
+			recv(o, n, h, b2b, g);
+			if (lightning) lightningFlights.push({from: g, to: o, n: n, hole: h, born: performance.now(), duration: 640});
+		}
 		return;
 	}
 	const each = Math.floor(total / fs.length);
@@ -405,7 +589,9 @@ function send(g, n, b2b=0) {
 		const normal = Math.min(k, normalLeft);
 		const bonus = k - normal;
 		normalLeft -= normal;
-		recv(o, normal, hole(), bonus, g);
+		const h = hole();
+		recv(o, normal, h, bonus, g);
+		if (lightning) lightningFlights.push({from: g, to: o, n: k, hole: h, born: performance.now(), duration: 640});
 	});
 }
 function setlevel(cfg, i) { // set ai level
@@ -480,6 +666,10 @@ function setlevel(cfg, i) { // set ai level
       	}
       	return false;
       }
+      function b2bPayout(b2b) { // lines the B2B chain sends when it resets: (b2b-1)^2
+      	const k = Math.max(0, b2b - 1);
+      	return k * k;
+      }
       function power(lines, combo, spin) { // # of lines sent
       	let c = (lines - 1 + combo / 20 + (spin ? 1 : 0)) * (0.5 + combo / 2);
       	if (spin) c *= 2;
@@ -528,8 +718,10 @@ function setlevel(cfg, i) { // set ai level
       			g.pcsave = false;
       			return 0;
       		}
+      		const broke = g.combo > 0;
       		g.combo = 0;
       		g.surge = 0;
+      		if (broke && !g.bolt && !g.dead && g.b2bIn >= BOLT_TRIGGER) startBolt(g);
       		return 0;
       	}
       	const lines = c;
@@ -540,7 +732,7 @@ function setlevel(cfg, i) { // set ai level
       	g.b2b += 1;
       	b2bSound(g.b2b, g.vol);
       } else {
-      	b2bBonus = Math.max(0, g.b2b - 1);
+      	b2bBonus = b2bPayout(g.b2b);
       	g.b2b = 0;
       }
       c = power(lines, g.combo, spin);
@@ -550,6 +742,7 @@ function setlevel(cfg, i) { // set ai level
       const totalAttack = c + b2bBonus;
       g.surge += totalAttack;
       g.sent += totalAttack;
+      	if (g.bolt && g.sent - g.bolt.base >= g.bolt.need) passBolt(g);
       const pitch = 2 ** (Math.min(g.combo - 2, 24) / 24);
       if (g.combo > 1) sound("Acombo", pitch, ctx2.currentTime, g.vol);
       const normalLeft = cancel(g, c);
@@ -558,7 +751,7 @@ function setlevel(cfg, i) { // set ai level
       const sfx = c < 2 ? "A1lines" : c < 4 ? "A2lines" : c < 8 ? "A4lines" : c < 15 ? "A8lines" : c < 24 ? "A15lines" : c < 50 ? "A24lines" : "A50lines";
       sound(sfx + (spin ? "Spin" : ""), 1, ctx2.currentTime, g.vol);
       if (perfect) sound("Aclear", 1, ctx2.currentTime, g.vol);
-      if (totalAttack > 0) g.pop = {n: totalAttack, perfect: perfect, born: performance.now(), ox: -100 + Math.random() * 60, oy: 0.3 + Math.random() * 0.45, rot: (Math.random() - 0.5) * 0.4, hue: Math.floor(Math.random() * 360), acc: 0}; if (totalAttack > 0) popBurst(g, g.pop, totalAttack, perfect);
+      if (totalAttack > 0) g.pop = {n: totalAttack, perfect: perfect, born: performance.now(), ox: -100 + Math.random() * 60, oy: 0.3 + Math.random() * 0.45, rot: (Math.random() - 0.5) * 0.4, hue: Math.floor(Math.random() * 360), acc: 0, noConfetti: true};
       return lines;
       }
       function assistOn(g) { // infinite combo assist: human boards, width 4 only
@@ -672,9 +865,7 @@ function setlevel(cfg, i) { // set ai level
       	if (g.hintKey == key) return g.hint;
       	g.hintKey = key;
       	g.hint = null;
-      	const keep = sty;
-      	think(g, {look: look, style: "free"});
-      	sty = keep;
+      	think(g, {look: look, beam: 40});
       	if (lastBest && lastBest.cells) {
       		const chain = [];
       		for (let n = lastChain; n; n = n.prev) chain.unshift(n.step);
@@ -728,9 +919,8 @@ function explainText(g) { // why the trainer picked this spot, using only as muc
 	const target = {cells: h.cells, hold: h.hold};
 	let L = maxL;
 	let chain = h.chain;
-	const keep = sty;
 	for (let d = 0; d < maxL; d++) { // smallest lookahead that still picks this exact move
-		think(g, {look: d, style: "free"});
+		think(g, {look: d, beam: 40});
 		if (sameMove(lastBest, target)) {
 			L = d;
 			chain = [];
@@ -738,7 +928,6 @@ function explainText(g) { // why the trainer picked this spot, using only as muc
 			break;
 		}
 	}
-	sty = keep;
 	const cur = chain[0];
 	const q = g.bag;
 	const nm = i => q[i] || "?";
@@ -760,10 +949,12 @@ function toggleExplain() { // pause / resume the trainer explanation
 	if (expl) {
 		const d = performance.now() - expl.at;
 		for (const g of gs) {
+			if (g.bolt) g.bolt.at += d;
 			for (const k of ["startT", "last", "lockat", "qAt", "spawnAt", "born", "next", "diedAt", "inAt", "fxt"]) if (g[k]) g[k] += d;
 			if (g.pop && g.pop.born) g.pop.born += d;
 			if (g.fl) for (const f of g.fl) f.born += d;
 		}
+		for (const f of b2bFlights.concat(lightningFlights, surgeHits)) f.born += d;
 		inp = newinp();
 		expl = null;
 		return;
@@ -919,6 +1110,12 @@ function place(g) { // place down piece
       	g.hold = true;
       	g.lockat = 0;
       	g.resets = 15;
+      	{ // pieces placed and recent speed: the cpu reads these off its opponent and uses them to pace itself
+      		const nowT = performance.now();
+      		if (g.lastPlaceAt) {const inst = 1000 / Math.max(60, nowT - g.lastPlaceAt); g.ppsNow = g.ppsNow ? g.ppsNow * 0.7 + inst * 0.3 : inst;}
+      		g.lastPlaceAt = nowT;
+      		g.placed += 1;
+      	}
       	const lines = clear(g, spin);
       	if (lines == 0) garbage(g);
       	else g.lc = [];
@@ -1095,6 +1292,7 @@ function place(g) { // place down piece
       	const n = names[i];
       	if (setup.pieces[n] && bagp().length == 1) return;
       	setup.pieces[n] = !setup.pieces[n];
+      	saveBag();
       }
       function fits(rows, shape, x, y) {
       	for (const [cx, cy] of shape) {
@@ -1134,42 +1332,6 @@ function place(g) { // place down piece
       	}
       	return out;
       }
-      function wellcol(rows) { // well column: keep the 9-0 well on one edge; split point for 6-3 and 7-2
-      	if (sty.split == null) return bw - 1;
-      	const cs = [...new Set([Math.round((bw - 1) * sty.split), Math.round((bw - 1) * (1 - sty.split))])];
-      	let best = cs[0];
-      	let low = Infinity;
-      	for (const x of cs) {
-      		let h = 0;
-      		for (let y = 0; y < bh; y++) if (rows[y] >> x & 1) {h = bh - y; break;}
-      		if (h < low) {low = h; best = x;}
-      	}
-      	return best;
-      }
-      function solid(rows, x, y) { // wall, floor or filled cell
-      	return x < 0 || x >= bw || y >= bh || (y >= 0 && (rows[y] >> x & 1) == 1);
-      }
-      function slots(rows, well) { // spin setups: caves under an overhang and t-slots
-      	let cave = 0;
-      	let tslot = 0;
-      	for (let y = 1; y < bh; y++) {
-      		for (let x = 0; x < bw; x++) {
-      			if (x == well || solid(rows, x, y) || solid(rows, x, y - 1)) continue;
-      			const l = solid(rows, x - 1, y);
-      			const r = solid(rows, x + 1, y);
-      			if (solid(rows, x, y + 1)) {
-      				if (l != r) { // one side wall, other side open beneath an overhang
-      					const dx = l ? 1 : -1;
-      					if (solid(rows, x + dx, y - 1) && solid(rows, x + dx, y + 1)) cave += 1;
-      				}
-      			} else if (y < bh - 1 && x > 0 && x < bw - 1 && !l && !r) { // t-slot: open t shape with 3 corners filled
-      				const c = solid(rows, x - 1, y - 1) + solid(rows, x + 1, y - 1) + solid(rows, x - 1, y + 1) + solid(rows, x + 1, y + 1);
-      				if (c >= 3) tslot += 1;
-      			}
-      		}
-      	}
-      	return {cave: cave, tslot: tslot};
-      }
       function stackPressure(rows) { // smooth survival urgency: 0 when safe, 1 near the top
       	let top = bh;
       	for (let y = 0; y < bh; y++) {
@@ -1183,289 +1345,674 @@ function place(g) { // place down piece
       	return g.board.map(r => r.reduce((m, c, x) => c ? m | 1 << x : m, 0));
       }
       function aiPps(g) { // survival mode accelerates up to 100% without changing the selected base speed
-      	return g.cfg.pps * (1 + 1.00 * stackPressure(boardRows(g)));
+      	return g.cfg.pps * (1 + 1.00 * stackPressure(boardRows(g))) * paceBoost(g, performance.now());
       }
-      function setupPotential(rows, nextName=null) { // value setups that the upcoming piece can actually use
-      	const key = (nextName || "-") + ":" + rows.join(",");
-      	if (setupCache.has(key)) return setupCache.get(key);
-      	const s = slots(rows, wellcol(rows));
-      	const hasNext = !!nextName;
-      	const tFactor = nextName == "T" ? 2.5 : hasNext ? 0.35 : 0.8;
-      	const allFactor = nextName && nextName != "T" ? 2 : 0.8;
-      	const tValue = Math.min(s.tslot, 3) * sty.tslot * tFactor;
-      	const allValue = Math.min(s.cave, sty.pcap) * sty.pocket * allFactor;
-      	const value = (tValue + allValue) * (sty.setup ?? 1);
-      	setupCache.set(key, value);
-      	return value;
-      }
-      function evaluate(rows, nextName=null) { // score the scenario using the selected stacking style
-      	if (bw == 4) return evaluate4(rows, nextName);
-      	const well = wellcol(rows);
-      	let holes = 0;
-      	let total = 0;
-      	let bump = 0;
-      	let peak = 0;
-      	let last = null;
-      	let wellh = 0;
-      	for (let x = 0; x < bw; x++) {
-      		let h = 0;
-      		for (let y = 0; y < bh; y++) {
-      			if (rows[y] >> x & 1) {
-      				if (!h) h = bh - y;
-      			} else if (h) holes += 1;
+      // ---- downstacking, attack timing and pace ----
+      const DOWN_ON = 0.5, DOWN_OFF = 0.3; // downstack when the stack (plus garbage about to land) passes 50% of the board, stop under 30%
+      const EVIL_MIN = 0.6; // the search only hoards/cashes B2B by opponent weakness at cpu levels this smart (Very Hard and up); the drop hold scales by level instead
+      const HOLD_MAX = 2000; // longest the top level (Inhumane) will sit on a ready attack (ms); easier levels get a proportional share
+      function holdMax(g) {return HOLD_MAX * g.cfg.level / (levels.length - 1) * persOf(g).wait;}
+      // every cpu has its own fixed hold-and-strike personality (never shown): tied to its slot, so CPU 3 plays the same way every round
+      // wait: share of its level's hold limit  pick: how picky it starts (+ = pickier)  hoard: how hard it saves B2B while you look safe
+      // risk / press: how much it cares about your misdrops and shake / about your stack being tall
+      const DEFAULT_PERS = {wait: 0.7, pick: 0, hoard: 1, risk: 1, press: 1};
+      const PERS_RANGE = {wait: [0.3, 1], pick: [-0.2, 0.15], hoard: [0.4, 1.7], risk: [0.5, 1.8], press: [0.5, 1.8]};
+      const PERS_SEED = {wait: 101, pick: 202, hoard: 303, risk: 404, press: 505};
+      const PERS_SLOTS = 16;
+      const persOrder = {};
+      function persFor(n) { // each trait is spread over all the slots in its own shuffled order, so no two cpus share a value
+      	const slot = ((n % PERS_SLOTS) + PERS_SLOTS) % PERS_SLOTS;
+      	const out = {};
+      	for (const k in PERS_RANGE) {
+      		if (!persOrder[k]) {
+      			let seed = PERS_SEED[k];
+      			const rnd = () => {seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296;};
+      			const idx = Array.from({length: PERS_SLOTS}, (_, i) => i);
+      			for (let i = idx.length - 1; i > 0; i--) {const j = Math.floor(rnd() * (i + 1)); [idx[i], idx[j]] = [idx[j], idx[i]];}
+      			persOrder[k] = idx;
       		}
-      		if (x == well) {wellh = h; last = null; continue;}
-      		total += h;
-      		peak = Math.max(peak, h);
-      		if (last != null) bump += Math.abs(h - last);
-      		last = h;
-      	}
-      	const pressure = stackPressure(rows);
-      	const stackavg = total / Math.max(1, bw - 1);
-      	const wellpen = Math.max(0, wellh - Math.max(0, stackavg - 4)) * 1.5 * sty.wellw;
-      	let ready = 0;
-      	const wmask = full & ~(1 << well);
-      	for (let y = 0; y < bh; y++) {
-      		if ((rows[y] & wmask) == wmask && !(rows[y] >> well & 1)) ready += 1;
-      	}
-      	const quadValue = Math.min(ready, 4) * sty.quad;
-      	// Avoid building a tall one-column well that only an I-piece can rescue.
-      	// A ready quad or an immediately available I-piece makes that height useful.
-      	const iDebt = nextName == "I" || ready > 0 ? 0 : Math.max(0, wellh - 3) ** 2 * (sty.iDebt ?? 0);
-      	const heightPenalty = Math.max(0, peak - bh * 0.38) ** 2 * (sty.height ?? 0);
-      	const survival = pressure * (-(holes * 12) - total * 0.9 - Math.max(0, peak - bh * 0.28) ** 2 * 1.8);
-      	return holes * -7 - total * 0.2 - bump * 0.7 - Math.max(0, peak - bh / 2) * 4 - wellpen - iDebt - heightPenalty + quadValue + setupPotential(rows, nextName) + survival;
-      }
-      function evaluate4(rows, nextName=null) { // 4-wide: preserve combo feed while still valuing spin setups
-      	let holes = 0;
-      	let total = 0;
-      	for (let x = 0; x < bw; x++) {
-      		let h = 0;
-      		for (let y = 0; y < bh; y++) {
-      			if (rows[y] >> x & 1) {
-      				if (!h) h = bh - y;
-      			} else if (h) holes += 1;
-      		}
-      		total += h;
-      	}
-      	const pressure = stackPressure(rows);
-      	let feed = 0;
-      	for (let y = 0; y < bh; y++) {
-      		const c = (rows[y] & 1) + (rows[y] >> 1 & 1) + (rows[y] >> 2 & 1) + (rows[y] >> 3 & 1);
-      		if (c == 3) feed += 1;
-      	}
-      	const survival = pressure * (-(holes * 12) - total * 1.1);
-      	return holes * -7 - total * 0.15 + Math.min(feed, 6) * 0.8 + pot1(rows) * 3 + pot2(rows) * 4 + setupPotential(rows, nextName) + survival;
-      }
-      function reach(g, name, x, y, rot, trackPath=true) {
-      	const out = [];
-      	if (!shapes[name] || collision(g, shapes[name][rot], x, y)) return out;
-      	const seen = new Set();
-      	const done = new Set();
-      	const id = (x, y, rot, flag, name) => ((((rot * (bw + 8) + x + 4) * (bh + 8) + y + 4) * 2 + flag) * 2) + (name == "UL" ? 1 : 0);
-      	const queue = [{x, y, rot, flag: 0, name, path: trackPath ? [] : null}];
-      	seen.add(id(x, y, rot, 0, name));
-      	for (let q = 0; q < queue.length; q++) {
-      		const state = queue[q];
-      		const shape = shapes[state.name][state.rot];
-      		let landY = state.y;
-      		while (!collision(g, shape, state.x, landY + 1)) landY += 1;
-      		// Gravity/hard drop after a rotation is allowed: only a subsequent player move clears the flag.
-      		const spin = spinCheck(g, state.name, shape, state.x, landY, !!state.flag);
-      		const abs = cells[state.name][state.rot].map(([cx, cy]) => [state.x + cx, landY + cy]);
-      		if (abs.every(([, by]) => by >= 0)) {
-      			const key = abs.map(([bx, by]) => by * bw + bx).sort((a, b) => a - b).join() + (spin ? "s" : "");
-      			if (!done.has(key)) {
-      				done.add(key);
-      				out.push({cells: abs, spin: !!spin, path: state.path || [], name: state.name});
-      			}
-      		}
-      		const next = [];
-      		for (const [input, dx] of [["left", -1], ["right", 1]]) {
-      			if (!collision(g, shape, state.x + dx, state.y)) next.push([input, state.x + dx, state.y, state.rot, 0, state.name]);
-      		}
-      		if (!collision(g, shape, state.x, state.y + 1)) next.push(["down", state.x, state.y + 1, state.rot, 0, state.name]);
-      		for (const [input, turn] of [["cw", 1], ["ccw", 3], ["180", 2]]) {
-      			const nextRot = (state.rot + turn) % 4;
-      			for (const [dx, dy] of kicks[input]) {
-      				if (!collision(g, shapes[state.name][nextRot], state.x + dx, state.y + dy)) {
-      					next.push([input, state.x + dx, state.y + dy, nextRot, 1, state.name]);
-      					break;
-      				}
-      			}
-      		}
-      		if (twin[state.name]) {
-      			for (const [dx, dy] of kicks.cw) {
-      				if (!collision(g, shapes[twin[state.name]][state.rot], state.x + dx, state.y + dy)) {
-      					next.push(["x", state.x + dx, state.y + dy, state.rot, 1, twin[state.name]]);
-      					break;
-      				}
-      			}
-      		}
-      		for (const [input, nx, ny, nextRot, flag, nextName] of next) {
-      			const key = id(nx, ny, nextRot, flag, nextName);
-      			if (seen.has(key)) continue;
-      			seen.add(key);
-      			queue.push({x: nx, y: ny, rot: nextRot, flag: flag, name: nextName, path: trackPath ? [...state.path, input] : null});
-      		}
+      		const [lo, hi] = PERS_RANGE[k];
+      		out[k] = lo + (hi - lo) * (persOrder[k][slot] + 0.5) / PERS_SLOTS;
       	}
       	return out;
       }
-      function child(node, done, spin, held, i, first, name, nextName=null, src=null) {
-      	const combo = done.lines > 0 ? node.combo + 1 : 0;
-      	const atk = done.lines > 0 ? power(done.lines, combo, spin && !sty.nospin) : 0; // plain stackers don't count on spin damage
-      	let total = node.total + atk * 3 + done.lines * 2;
-      	// Survival mode makes clears and actual height reduction increasingly valuable near the top.
-      	const beforePressure = node.rows ? stackPressure(node.rows) : 0;
-      	const afterPressure = stackPressure(done.rows);
-      	const danger = Math.max(beforePressure, afterPressure);
-      	if (done.lines > 0) total += done.lines * danger * 24;
-      if (node.rows && danger > 0) {
-      		const beforeTop = node.rows.findIndex(r => r != 0);
-      		const afterTop = done.rows.findIndex(r => r != 0);
-      		const beforeHeight = beforeTop < 0 ? 0 : bh - beforeTop;
-      		const afterHeight = afterTop < 0 ? 0 : bh - afterTop;
-      		total += Math.max(0, beforeHeight - afterHeight) * danger * 5;
+      function persOf(g) {return g.pers || DEFAULT_PERS;}
+      const HOLD_MIN_ATK = 2; // attacks smaller than this (after cancelling its own garbage) are never worth waiting for
+      function pendTotal(g) {let n = 0; for (const c of g.pending) n += c.n; return n;}
+      function incoming(f) { // garbage queued on f plus B2B surges still flying toward it
+      	let n = pendTotal(f);
+      	for (const fl of b2bFlights) if (fl.to === f) n += fl.n;
+      	return n;
       }
-      	// Preserve an existing setup unless this placement actually cashes it in.
-      	if (node.rows && !spin && sty.preserve > 0) {
-      		const before = setupPotential(node.rows);
-      		const after = setupPotential(done.rows);
-      		total -= Math.max(0, before - after) * sty.preserve;
-      	}
-      	let broke = node.broke || false;
-      	if (bw == 4) {
-      		if (node.combo > 0 && done.lines == 0 && !broke) {broke = true; total -= 40 + node.combo * 4;}
-      		if (done.lines > 0) total += 25 + combo * 2;
-      	}
-      	// Spin rewards apply at every board width, not only on wider boards.
-      	if (spin && sty.nospin) total -= 12; // plain stackers pick the same placement without the final rotation
-      	else if (spin) total += (name == "T" ? sty.tB : sty.aB) * (done.lines > 0 ? 1 : 0.28);
-      	return {rows: done.rows, combo: combo, total: total, held: held, i: i, first: first || node.first, broke: broke, chain: {step: {name: name, lines: done.lines, spin: !!spin, combo: combo, src: src}, prev: node.chain || null}, value: total + evaluate(done.rows, nextName)};
+      function updateDown(g) { // downstack mode with hysteresis: on when tall, off once the stack is low again
+      	const h = (stackh(g) + Math.min(cap, pendTotal(g))) / bh;
+      	if (!g.down && h >= DOWN_ON) g.down = true;
+      	else if (g.down && h <= DOWN_OFF) g.down = false;
       }
-      function think(g, opt) { // decide which move is best
-      	setupCache = new Map();
-      	const look = opt && opt.look != null ? opt.look : levels[g.cfg.level].look;
-      	// A modestly wider beam helps deep levels retain alternate spin setups.
-      	// Deduplication below keeps this from multiplying the search cost blindly.
-      	const beamWidth = bw == 4 ? 8 : Math.min(5, Math.max(4, 3 + Math.ceil(look / 5)));
-      	sty = styles[opt && opt.style ? opt.style : levels[g.cfg.level].style];
-      	const seq = [g.curr.name, ...g.bag.slice(0, look + 1)];
-      	const rows = g.board.map(r => r.reduce((m, c, x) => c ? m | 1 << x : m, 0));
-      	const held = g.held.name || null;
-      	const roots = [{hold: false, name: g.curr.name, x: g.curr.x, y: g.curr.y, rot: g.curr.rot, i: 1, held: held}];
+      function downLevel(g) { // 0 when not downstacking, up to 1 near the top
+      	if (!g.down) return 0;
+      	const h = (stackh(g) + Math.min(cap, pendTotal(g))) / bh;
+      	return Math.max(0.35, clamp01((h - 0.3) / 0.45));
+      }
+      function paceBoost(g, now) { // after sitting on an attack the cpu speeds up until its average pps is back on its base pps
+      	if (!g.holdDebt || !g.cfg) return 1;
+      	const behind = g.cfg.pps * (now - g.startT) / 1000 - g.placed;
+      	if (behind <= 0.3) {g.holdDebt = false; return 1;}
+      	return Math.min(2.2, 1 + 0.3 * behind);
+      }
+      function foeOutlook(f) { // every placement f could make next, with the lines each would clear
+      	if (!f.curr || !f.curr.name) return null;
+      	const rows = boardRows(f);
+      	return options(f).map(o => ({...stick(rows, o.cells), next: o.next}));
+      }
+      function wouldDie(f, res, extra) { // f can't clear anywhere: does its pending garbage plus extra top it out
+      	const add = [];
+      	for (const chunk of f.pending) for (let i = 0; i < chunk.n && add.length < cap; i++) add.push(full & ~(1 << chunk.hole));
+      	for (let i = 0; i < extra && add.length < cap; i++) add.push(full & ~1);
+      	if (add.length == 0) return false;
+      	return res.every(r => {
+      		for (let i = 0; i < add.length; i++) if (r.rows[i]) return true;
+      		return spawnhit(r.rows.slice(add.length).concat(add), r.next);
+      	});
+      }
+      function misdropRisk(f, now) { // how likely f is to botch its next piece
+      	let r = f.ai ? (levelMistake[f.cfg.level] || 0) * (f.shake > 0.01 ? 2 : 1) : 0.05 + (f.shake > 0.01 ? 0.05 : 0);
+      	r += 0.1 * clamp01((stackh(f) / bh - 0.4) / 0.4); // people panic when the stack is tall
+      	r += 0.08 * clamp01(incoming(f) / 8); // ...and under garbage pressure
+      	if (!f.ai && f.placed > 3 && f.ppsNow) {
+      		const avg = f.placed / Math.max(1, (now - f.startT) / 1000);
+      		r += 0.08 * clamp01((f.ppsNow - avg) / Math.max(0.5, avg)); // rushing faster than their usual pace
+      	}
+      	return Math.min(0.6, r);
+      }
+      function foeRead(f, atk, now, P) { // how badly an attack of atk would hurt f right now: v in 0..1, kill = it can't survive it
+      	const stack = stackh(f), inc = incoming(f);
+      	const res = foeOutlook(f);
+      	const can = !res || res.length == 0 || res.some(r => r.lines > 0); // can it clear (and so cancel) with the piece it has
+      	const fly = inc - pendTotal(f);
+      	let kill = !can && wouldDie(f, res, atk + fly); // exact: no clear anywhere and the garbage overflows the board
+      	if (stack + inc + atk >= bh + 2) kill = true; // so much garbage queued that cancelling it all is hopeless
+      	const press = clamp01(((stack + 0.8 * (inc + atk)) / bh - 0.3) / 0.6);
+      	P = P || DEFAULT_PERS;
+      	const risk = misdropRisk(f, now);
+      	const shake = clamp01(f.shake / fxcfg.shakeMax); // just got hit: misdrop odds are doubled while the board shakes
+      	return {v: clamp01(0.4 * press * P.press + 0.25 * (can ? 0 : 1) + (0.2 * clamp01(risk / 0.25) + 0.15 * shake) * P.risk), kill: kill};
+      }
+      function bestRead(g, atk, now) { // the opponent this attack would hurt most
+      	const foes = gs.filter(o => o !== g && !o.dead);
+      	const share = setup.target == "high" ? atk : Math.ceil(atk / Math.max(1, foes.length));
+      	let best = {v: 0, kill: false};
+      	for (const f of foes) {
+      		const r = foeRead(f, share, now, persOf(g));
+      		if (r.kill) return r;
+      		if (r.v > best.v) best = r;
+      	}
+      	return best;
+      }
+      function endHold(g, time) {
+      	if (g.holdT) {g.heldMs += time - g.holdT; g.holdT = 0; g.holdDebt = true;}
+      	return false;
+      }
+      function strikeHold(g, time) { // true: keep sitting on the planned attack until the opponent is in the worst spot
+      	const net = g.planAtk - pendTotal(g); // the clear cancels its own garbage first
+      	const maxWait = holdMax(g);
+      	if (g.bolt || maxWait < 100 || g.down || net < HOLD_MIN_ATK || stackPressure(boardRows(g)) > 0.4) return endHold(g, time);
+      	if (!g.holdT) g.holdT = time;
+      	const waited = time - g.holdT;
+      	if (waited >= maxWait) return endHold(g, time);
+      	if (!g.read || time - g.readAt > 120) {g.read = bestRead(g, net, time); g.readAt = time;}
+      	if (g.read.kill) return endHold(g, time);
+      	const need = clamp01(0.72 + persOf(g).pick) - 0.5 * waited / maxWait; // gets less picky the longer it waits
+      	if (g.read.v >= need) return endHold(g, time);
+      	return true;
+      }
+      function planAttack(g) { // attack the first placement of the chosen plan will send
+      	let s = lastChain;
+      	if (!s) return 0;
+      	while (s.prev) s = s.prev;
+      	const st = s.step;
+      	if (!st.lines) return 0;
+      	const bonus = (st.spin || st.lines >= 4) ? 0 : b2bPayout(g.b2b);
+      	return power(st.lines, st.combo, st.spin) + bonus;
+      }
+      // ---- cpu brain ----
+      // Moves are found with bit masks: bit (x + OX) of a row mask means "the piece can be at column x".
+      const OX = 3, OY = 4;
+      const pieceInfo = {}; // per piece: its 4 rotations (8 for U / UL, which can morph into each other)
+      let gen = null; // scratch buffers for the move generator, rebuilt when the board size changes
+      function infoOf(name) {
+      	let info = pieceInfo[name];
+      	if (info) return info;
+      	const states = [];
+      	const ids = [];
+      	for (const n of twin[name] ? [name, twin[name]] : [name]) {
+      		for (let r = 0; r < 4; r++) {
+      			const list = cells[n][r];
+      			const mx = Math.min(...list.map(c => c[0]));
+      			const my = Math.min(...list.map(c => c[1]));
+      			const shape = list.map(([x, y]) => (x - mx) + "," + (y - my)).sort().join("|");
+      			if (!ids.includes(shape)) ids.push(shape);
+      			const near = new Map();
+      			for (const [x, y] of list) for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) near.set((x + dx) + "," + (y + dy), [x + dx, y + dy]);
+      			states.push({name: n, rot: r, cells: list, near: [...near.values()], id: ids.indexOf(shape), mx: mx, my: my});
+      		}
+      	}
+      	return pieceInfo[name] = {states: states, morph: !!twin[name]};
+      }
+      function buffers() {
+      	const H = bh + OY + 3;
+      	if (gen && gen.bw == bw && gen.bh == bh) return gen;
+      	return gen = {bw: bw, bh: bh, H: H, wall: new Int32Array(H), free: new Int32Array(H * 8), reach: new Int32Array(H * 8), rot: new Int32Array(H * 8), dirty: new Uint8Array(H * 8), stack: new Int32Array(H * 8), seen: new Int32Array(8 * H * 32), stamp: 0};
+      }
+      // every placement of `name` on a row-mask board, starting from (sx, sy, srot). Returns [{s, x, y, spin}]
+      function moves(rows, name, sx=spawnx, sy=spawny, srot=0, nospin=false) {
+      	const info = infoOf(name);
+      	const B = buffers();
+      	const {H, wall, free, reach, rot, dirty, stack, seen} = B;
+      	const ns = info.states.length;
+      	const range = (1 << (bw + OX)) - 1;
+      	const walls = ~(full << OX);
+      	let top = 0;
+      	while (top < bh && rows[top] == 0) top++;
+      	const open = sy == spawny && srot == 0 && sx == spawnx && top - 6 >= spawny; // open air above the stack: skip straight down to it
+      	const lo = open ? top - 6 : Math.min(sy, spawny) - 1;
+      	const first = lo + OY, last = bh - 1 + OY;
+      	for (let i = Math.max(0, first - 3); i < H; i++) {
+      		const y = i - OY;
+      		wall[i] = y >= bh ? -1 : y < 0 ? walls : (rows[y] << OX) | walls;
+      	}
+      	for (let s = 0; s < ns; s++) {
+      		const c = info.states[s].cells;
+      		const base = s * H;
+      		for (let i = Math.max(0, first - 2); i < H; i++) {
+      			let blocked = 0;
+      			for (let k = 0; k < c.length; k++) {
+      				const j = i + c[k][1];
+      				blocked |= j < H ? wall[j] >>> c[k][0] : -1;
+      			}
+      			free[base + i] = ~blocked & range;
+      			reach[base + i] = 0;
+      			rot[base + i] = 0;
+      			dirty[base + i] = 0;
+      		}
+      	}
+      	let sp = 0;
+      	const push = (at, bits) => {
+      		if (!(bits & ~reach[at])) return;
+      		reach[at] |= bits;
+      		if (!dirty[at]) {dirty[at] = 1; stack[sp++] = at;}
+      	};
+      	if (open) {
+      		for (let s = 0; s < ns; s++) push(s * H + first, free[s * H + first]);
+      	} else {
+      		const at = srot * H + sy + OY;
+      		push(at, free[at] & (1 << (sx + OX)));
+      	}
+      	const turns = [[kicks.cw, 1], [kicks.ccw, 3], [kicks["180"], 2]];
+      	while (sp > 0) {
+      		const at = stack[--sp];
+      		dirty[at] = 0;
+      		const s = (at / H) | 0;
+      		const i = at - s * H;
+      		const f = free[at];
+      		let v = reach[at];
+      		for (;;) { // slide left and right
+      			const n = v | (((v << 1) | (v >>> 1)) & f);
+      			if (n == v) break;
+      			v = n;
+      		}
+      		reach[at] = v;
+      		if (i < last) push(at + 1, v & free[at + 1]);
+      		const turnCount = turns.length + (info.morph ? 1 : 0);
+      		for (let t = 0; t < turnCount; t++) {
+      			const morph = t == turns.length;
+      			const list = morph ? kicks.cw : turns[t][0];
+      			const to = morph ? s ^ 4 : (s & 4) | ((s + turns[t][1]) & 3);
+      			let rem = v;
+      			for (let k = 0; k < list.length && rem; k++) {
+      				const dx = list[k][0];
+      				const j = i + list[k][1];
+      				if (j < first || j > last) continue;
+      				const g = free[to * H + j];
+      				const ok = rem & (dx >= 0 ? g >>> dx : g << -dx);
+      				if (!ok) continue;
+      				rem &= ~ok;
+      				const moved = dx >= 0 ? ok << dx : ok >>> -dx;
+      				rot[to * H + j] |= moved;
+      				push(to * H + j, moved);
+      			}
+      		}
+      	}
+      	const out = [];
+      	const stamp = ++B.stamp;
+      	for (let s = 0; s < ns; s++) {
+      		const st = info.states[s];
+      		const base = s * H;
+      		for (let i = Math.max(first, OY - 2); i <= last; i++) {
+      			const at = base + i;
+      			const land = reach[at] & ~free[at + 1];
+      			if (!land) continue;
+      			const y = i - OY;
+      			let spun = nospin ? 0 : rot[at] & land;
+      			if (spun) {
+      				if (setup.spinall) { // any rotation touching the stack
+      					let t = 0;
+      					for (const [cx, cy] of st.near) {
+      						const by = y + cy;
+      						if (by >= 0 && by < bh) t |= cx >= 0 ? (rows[by] << OX) >>> cx : (rows[by] << OX) << -cx;
+      					}
+      					spun &= t;
+      				} else if (st.name == "T") { // three of four corners
+      					const a = wall[i], b = i + 2 < H ? wall[i + 2] : -1;
+      					const c0 = a, c1 = a >>> 2, c2 = b, c3 = b >>> 2;
+      					spun &= (c0 & c1 & (c2 | c3)) | (c2 & c3 & (c0 | c1));
+      				} else { // immobile
+      					spun &= ~(free[at] << 1) & ~(free[at] >>> 1) & ~free[at - 1];
+      				}
+      			}
+      			for (let bits = land; bits; bits &= bits - 1) {
+      				const bit = bits & -bits;
+      				const xi = 31 - Math.clz32(bit);
+      				const x = xi - OX;
+      				let valid = true;
+      				for (let k = 0; k < st.cells.length; k++) if (y + st.cells[k][1] < 0) {valid = false; break;}
+      				if (!valid) continue;
+      				const spin = spun & bit ? 1 : 0;
+      				const key = ((st.id * H + i + st.my) << 5) + xi + st.mx;
+      				const old = seen[key];
+      				if (old >>> 12 == stamp) { // same cells already listed: keep the spin version
+      					if (spin) {const m = out[old & 4095]; m.spin = 1; m.s = s; m.x = x; m.y = y;}
+      					continue;
+      				}
+      				seen[key] = (stamp << 12) | out.length;
+      				out.push({s: s, x: x, y: y, spin: spin});
+      			}
+      		}
+      	}
+      	if (B.stamp > 500000) {B.stamp = 0; seen.fill(0);}
+      	return out;
+      }
+      function cellsOf(name, m) { // board cells of a placement
+      	return infoOf(name).states[m.s].cells.map(([cx, cy]) => [m.x + cx, m.y + cy]);
+      }
+      function reach(g, name, x, y, rot) { // placements on a live board
+      	if (!shapes[name] || collision(g, shapes[name][rot], x, y)) return [];
+      	return moves(boardRows(g), name, x, y, rot).map(m => ({cells: cellsOf(name, m), spin: !!m.spin}));
+      }
+      function route(rows, name, x, y, rot, target) { // shortest list of inputs that ends in `target`
+      	const info = infoOf(name);
+      	const ok = (s, x, y) => {
+      		for (const [cx, cy] of info.states[s].cells) {
+      			const bx = x + cx, by = y + cy;
+      			if (bx < 0 || bx >= bw || by >= bh || (by >= 0 && rows[by] >> bx & 1)) return false;
+      		}
+      		return true;
+      	};
+      	const key = cs => cs.map(([x, y]) => y * bw + x).sort((a, b) => a - b).join();
+      	const want = key(cellsOf(name, target));
+      	const queue = [{x: x, y: y, s: rot, rotated: false, path: []}];
+      	const seen = new Set([x + "," + y + "," + rot + ",0"]);
+      	for (let q = 0; q < queue.length; q++) {
+      		const a = queue[q];
+      		let land = a.y;
+      		while (ok(a.s, a.x, land + 1)) land++;
+      		if (!target.spin || (a.rotated && land == a.y)) { // a fall after rotating loses the spin
+      			if (key(cellsOf(name, {s: a.s, x: a.x, y: land})) == want) return a.path;
+      		}
+      		const next = [];
+      		if (ok(a.s, a.x - 1, a.y)) next.push(["left", a.x - 1, a.y, a.s, false]);
+      		if (ok(a.s, a.x + 1, a.y)) next.push(["right", a.x + 1, a.y, a.s, false]);
+      		if (ok(a.s, a.x, a.y + 1)) next.push(["down", a.x, a.y + 1, a.s, false]);
+      		const turns = [["cw", kicks.cw, (a.s & 4) | ((a.s + 1) & 3)], ["ccw", kicks.ccw, (a.s & 4) | ((a.s + 3) & 3)], ["180", kicks["180"], (a.s & 4) | ((a.s + 2) & 3)]];
+      		if (info.morph) turns.push(["x", kicks.cw, a.s ^ 4]);
+      		for (const [input, list, s] of turns) {
+      			for (const [dx, dy] of list) {
+      				if (ok(s, a.x + dx, a.y + dy)) {next.push([input, a.x + dx, a.y + dy, s, true]); break;}
+      			}
+      		}
+      		for (const [input, nx, ny, s, turned] of next) {
+      			const k = nx + "," + ny + "," + s + "," + (turned ? 1 : 0);
+      			if (seen.has(k)) continue;
+      			seen.add(k);
+      			queue.push({x: nx, y: ny, s: s, rotated: turned, path: [...a.path, input]});
+      		}
+      	}
+      	return null;
+      }
+      function bits(v) { // population count
+      	v -= (v >>> 1) & 0x55555555;
+      	v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
+      	return Math.imul((v + (v >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
+      }
+      // search weights (tuned by self-play)
+      const W = {
+      	b2b: 9, chain: 1.2, brk: 45, brkChain: 2.5, plain: 3, attack: 0.25, wasteT: 2,
+      	holes: 3.2, cover: 0.45, height: 0.35, high: 1.6, bump: 0.25, trans: 0.35, near: 0.5,
+      	ready: 2.6, readyNext: 5, lines: 0.6,
+      	combo: 5, feed: 3.5
+      };
+      function shape(rows, nospin) { // cheap board quality
+      	let cover = 0, holes = 0, buried = 0, trans = 0, near = 0, cells = 0, maxh = 0, bump = 0, total = 0;
+      	const inner = full >> 1;
+      	const well = nospin ? 1 << (bw - 1) : 0; // quad-only stackers keep the right column open
+      	for (let y = 0; y < bh; y++) {
+      		const r = rows[y];
+      		if (!r && !cover) continue;
+      		if (!maxh) maxh = bh - y;
+      		const h = cover & ~r;
+      		if (h) {holes += bits(h); buried += 1;}
+      		cover |= r;
+      		const c = bits(r);
+      		cells += c;
+      		if (c >= bw - 2 && c < bw) near += c == bw - 1 ? 1 : 0.4;
+      		trans += bits((r ^ (r >> 1)) & inner) + ((r & 1) ^ 1) + ((r >> (bw - 1) & 1) ^ 1);
+      		bump += bits((cover ^ (cover >> 1)) & (nospin ? inner >> 1 : inner));
+      		total += bits(cover & ~well);
+      	}
+      	let v = -W.holes * holes - W.cover * buried - W.bump * bump - W.trans * trans + W.near * Math.min(near, 6);
+      	const danger = Math.max(0, maxh - bh * 0.45);
+      	v -= W.height * total / bw + W.high * danger * danger;
+      	if (nospin) {
+      		let used = 0;
+      		for (let y = 0; y < bh; y++) if (rows[y] & well) used++;
+      		v -= used * 2.5;
+      	}
+      	return v;
+      }
+      function potential(rows, pool, nextA, nextB, nospin) { // which pieces could clear right now without breaking the chain
+      	let ready = 0, readyNext = 0, feed = 0, lines = 0;
+      	for (const name of pool) {
+      		let good = 0, any = 0;
+      		const info = infoOf(name);
+      		for (const m of moves(rows, name, spawnx, spawny, 0, nospin)) {
+      			const c = info.states[m.s].cells;
+      			let n = 0;
+      			for (let k = 0; k < c.length; k++) {
+      				const y = m.y + c[k][1];
+      				let row = rows[y];
+      				for (let j = 0; j < c.length; j++) if (m.y + c[j][1] == y) row |= 1 << (m.x + c[j][0]);
+      				if (row == full) n |= 1 << c[k][1];
+      			}
+      			const count = bits(n);
+      			if (!count) continue;
+      			any = 1;
+      			if (m.spin || count >= 4) good = Math.max(good, count);
+      		}
+      		feed += any;
+      		if (good) {
+      			ready += 1;
+      			lines += good;
+      			if (name == nextA || name == nextB) readyNext = 1;
+      		}
+      	}
+      	const scale = 7 / Math.max(1, pool.length);
+      	return W.ready * ready * scale + W.readyNext * readyNext + W.lines * lines * scale + (bw == 4 ? W.feed * feed * scale : 0);
+      }
+      function advance(node, name, m, ctx) { // play one placement on a search node
+      	const rows = node.rows.slice();
+      	const c = infoOf(name).states[m.s].cells;
+      	for (let k = 0; k < c.length; k++) rows[m.y + c[k][1]] |= 1 << (m.x + c[k][0]);
+      	let lines = 0, to = bh - 1;
+      	for (let y = bh - 1; y >= 0; y--) {
+      		if (rows[y] == full) lines++;
+      		else rows[to--] = rows[y];
+      	}
+      	while (to >= 0) rows[to--] = 0;
+      	let {combo, b2b, pc, pend, total} = node;
+      	const own = pend.reduce((a, q) => a + q.n, 0); // its own queued garbage, cancelled first by an attack
+      	const height = stackRows(node.rows);
+      	const danger = Math.max(0, Math.min(1, (height / bh - 0.5) / 0.3));
+      	let attack = 0;
+      	const placed = m.spin ? infoOf(name).states[m.s].name : "";
+      	if (lines) {
+      		combo += 1;
+      		let bonus = 0;
+      		const keeps = m.spin || lines >= 4;
+      		if (keeps) {
+      			b2b += 1;
+      			total += W.b2b + W.chain * Math.log2(1 + b2b);
+      		} else {
+      			bonus = b2bPayout(b2b);
+      			const cost = b2b ? W.brk + W.brkChain * Math.min(b2b, 40) : W.plain;
+      			total -= cost * (1 - 0.8 * danger) * (1 - 0.7 * ctx.dn) * (2 - ctx.strike);
+      			if (ctx.lethal && bonus >= ctx.lethal) total += 2000; // cashing the chain in now knocks the opponent out
+      			b2b = 0;
+      		}
+      		attack = power(lines, combo, m.spin);
+      		pc = !rows[bh - 1];
+      		if (pc) {attack *= 2; total += 15;}
+      		attack += bonus;
+      		if (ctx.lethal && bonus < ctx.lethal && attack - own >= ctx.lethal) total += 2000; // the whole attack, not just the B2B bonus, finishes it
+      		total += W.attack * Math.log2(1 + attack) * 4 * ctx.strike * (1 + 0.5 * ctx.dn) + danger * lines * 12;
+      		if (ctx.dn) total += ctx.dn * (lines * 6 + Math.min(attack, 12) * 0.6); // downstack, but keep the lines flying
+      		if (bw == 4) total += W.combo + Math.min(combo, 20) * 0.5;
+      		if (pend.length) {
+      			let n = attack;
+      			pend = pend.map(q => {const take = Math.min(q.n, n); n -= take; return {n: q.n - take, hole: q.hole};}).filter(q => q.n > 0);
+      		}
+      	} else {
+      		if (pc) pc = false;
+      		else {
+      			if (bw == 4 && combo > 0) total -= W.combo * 3 + combo;
+      			combo = 0;
+      		}
+      		if (ctx.dn) total -= ctx.dn * 4; // a placement that clears nothing only adds height
+      		if (name == "T" && !m.spin) total -= ctx.nospin ? 0 : W.wasteT;
+      		if (pend.length) { // garbage rises after a placement that clears nothing
+      			let n = 0;
+      			pend = pend.map(q => ({n: q.n, hole: q.hole}));
+      			while (pend.length && n < cap) {
+      				const q = pend[0];
+      				const take = Math.min(q.n, cap - n);
+      				for (let i = 0; i < take; i++) {
+      					if (rows[0]) total -= 5000;
+      					rows.copyWithin(0, 1);
+      					rows[bh - 1] = full & ~(1 << q.hole);
+      				}
+      				q.n -= take;
+      				n += take;
+      				if (!q.n) pend.shift();
+      			}
+      		}
+      	}
+      	return {rows: rows, combo: combo, b2b: b2b, pc: pc, pend: pend, total: total, lines: lines, spin: placed};
+      }
+      function stackRows(rows) {
+      	let y = 0;
+      	while (y < bh && !rows[y]) y++;
+      	return bh - y;
+      }
+      function hashRows(rows) {
+      	let a = 2166136261, b = 5381;
+      	for (let y = 0; y < bh; y++) {
+      		a = Math.imul(a ^ rows[y], 16777619);
+      		b = Math.imul(b ^ rows[y], 2246822519) + y | 0;
+      	}
+      	return (a >>> 0) * 1048576 + (b >>> 12);
+      }
+      // beam search over the piece queue, written as a generator so thinking can be spread over several frames
+      function* search(g, opt) {
+      	const lv = opt ? null : levels[g.cfg.level];
+      	const look = opt ? opt.look : lv.look;
+      	const width = opt ? opt.beam : lv.beam;
+      	const nospin = lv ? !!lv.nospin : false;
+      	const smart = lv ? lv.smart : 1; // how strongly the cpu values keeping spins and quads available
+      	const seq = [g.curr.name, ...g.bag.slice(0, look + 2)];
+      	const pool = [...new Set(bagp())];
+      	const foes = gs.filter(o => o !== g && !o.dead);
+      	const ctx = {nospin: nospin, lethal: 0, dn: opt ? 0 : downLevel(g), strike: 1};
+      	if (!opt && smart && foes.length == 1) ctx.lethal = Math.max(4, bh - stackh(foes[0]) - incoming(foes[0])); // counts garbage already on its way
+      	if (!opt && smart >= EVIL_MIN && foes.length) { // attack timing: cash in when the opponent is vulnerable, hoard when they aren't
+      		ctx.strike = Math.max(0.3, 1.05 + 0.9 * persOf(g).hoard * (bestRead(g, 6, performance.now()).v - 0.5)); // hoarders swing harder between saving and cashing
+      		if (ctx.dn) ctx.strike = Math.max(ctx.strike, 1);
+      	}
+      	const start = {rows: Int32Array.from(boardRows(g)), combo: g.combo, b2b: g.b2b, pc: g.pcsave, pend: g.pending.map(q => ({n: q.n, hole: q.hole})), total: 0};
+      	const roots = [{hold: false, name: seq[0], x: g.curr.x, y: g.curr.y, rot: g.curr.rot, qi: 1, held: g.held.name || null}];
       	if (g.hold) {
-      		if (held) roots.push({hold: true, name: held, x: spawnx, y: spawny, rot: 0, i: 1, held: g.curr.name});
-      		else if (seq[1]) roots.push({hold: true, name: seq[1], x: spawnx, y: spawny, rot: 0, i: 2, held: g.curr.name});
+      		if (g.held.name) roots.push({hold: true, name: g.held.name, x: spawnx, y: spawny, rot: 0, qi: 1, held: seq[0]});
+      		else if (seq[1]) roots.push({hold: true, name: seq[1], x: spawnx, y: spawny, rot: 0, qi: 2, held: seq[0]});
       	}
-      	let beam = [];
-      	for (const root of roots) {
-      		for (const c of reach(g, root.name, root.x, root.y, root.rot)) {
-      			const node = {rows: rows, combo: g.combo, total: -c.path.length * 0.05};
-      			beam.push(child(node, stick(rows, c.cells), c.spin, root.held, root.i, {hold: root.hold, path: c.path, cells: c.cells, name: c.name}, c.name, seq[root.i], root.hold ? (held ? "hold" : 1) : 0));
+      	const readiness = new Map();
+      	function rank(list, limit) { // cheap score first, then the costly readiness check on the front runners
+      		list.sort((a, b) => b.value - a.value);
+      		const seen = new Set();
+      		const short = [];
+      		for (const n of list) {
+      			const key = hashRows(n.rows) + "/" + n.combo + "/" + n.b2b + "/" + n.held + "/" + n.qi;
+      			if (seen.has(key)) continue;
+      			seen.add(key);
+      			short.push(n);
+      			if (short.length >= limit) break;
+      		}
+      		return short;
+      	}
+      	function refine(n) {
+      		if (!smart) return;
+      		const nextA = seq[n.qi], nextB = n.held;
+      		const key = hashRows(n.rows) + nextA + nextB;
+      		let v = readiness.get(key);
+      		if (v == null) {
+      			v = potential(n.rows, pool, nextA, nextB, nospin);
+      			readiness.set(key, v);
+      		}
+      		n.value += v * smart * (1 - 0.6 * ctx.dn);
+      	}
+      	function grow(node, name, list, held, qi, rootIndex, src, out) {
+      		for (const m of list) {
+      			const n = advance(node, name, m, ctx);
+      			n.held = held;
+      			n.qi = qi;
+      			n.root = rootIndex < 0 ? null : node.root;
+      			n.value = n.total + shape(n.rows, nospin);
+      			if (spawnhit(n.rows, seq[qi])) n.value -= 3000;
+      			n.chain = {step: {name: name, lines: n.lines, spin: !!m.spin, combo: n.combo, src: src}, prev: node.chain || null};
+      			out.push(n);
       		}
       	}
-      	lastBest = null;
-      	lastChain = null;
-      	if (beam.length == 0) return ["drop"];
-      	function prune(nodes) {
-      		const best = new Map();
-      		for (const node of nodes) {
-      			const key = node.rows.join(",") + "/" + node.combo + "/" + node.held + "/" + node.i + "/" + !!node.broke;
-      			const old = best.get(key);
-      			if (!old || node.value > old.value) best.set(key, node);
-      		}
-      		return [...best.values()].sort((a, b) => b.value - a.value).slice(0, beamWidth);
+      	let first = [];
+      	for (const r of roots) {
+      		if (collision(g, shapes[r.name][r.rot], r.x, r.y)) continue;
+      		const list = moves(start.rows, r.name, r.x, r.y, r.rot, nospin);
+      		const before = first.length;
+      		grow(start, r.name, list, r.held, r.qi, -1, r.hold ? (g.held.name ? "hold" : 1) : 0, first);
+      		for (let i = before; i < first.length; i++) first[i].root = {hold: r.hold, name: r.name, x: r.x, y: r.y, rot: r.rot, move: list[i - before]};
+      		yield;
       	}
-      	const rootCands = beam.slice(); // every first-move option, for natural mistakes
-      	beam = prune(beam);
-      	// Future pieces use the same reachable-move search as the current piece.
-      	// Cache by board + piece so deep lookahead does not repeatedly BFS identical states.
-      	const reachCache = new Map();
-      	function futurePlacements(boardRows, name) {
-      		const key = name + ":" + boardRows.join(",");
-      		if (reachCache.has(key)) return reachCache.get(key);
-      		const sim = {board: boardRows.map(mask => Array.from({length: bw}, (_, x) => mask >> x & 1 ? true : null))};
-      		const result = reach(sim, name, spawnx, spawny, 0, false);
-      		reachCache.set(key, result);
-      		return result;
-      	}
+      	const result = {first: first, beam: [], done: false};
+      	let beam = rank(first, Math.max(width * 2, 8));
+      	for (const n of beam) {refine(n); yield;}
+      	beam.sort((a, b) => b.value - a.value);
+      	beam = beam.slice(0, width);
+      	result.beam = beam;
+      	yield result;
       	for (let d = 1; d <= look; d++) {
       		const next = [];
       		for (const node of beam) {
-      			const opts = [{name: seq[node.i], held: node.held, i: node.i + 1, src: node.i}];
-      			if (node.held) opts.push({name: node.held, held: seq[node.i], i: node.i + 1, src: "hold"});
-      			else if (seq[node.i + 1]) opts.push({name: seq[node.i + 1], held: seq[node.i], i: node.i + 2, src: node.i + 1});
-      			for (const option of opts) {
-      				if (!option.name) continue;
-      				for (const placement of futurePlacements(node.rows, option.name)) {
-      					const done = stick(node.rows, placement.cells);
-      					next.push(child(node, done, placement.spin, option.held, option.i, null, placement.name, seq[option.i], option.src));
-      				}
-      			}
+      			const cur = seq[node.qi];
+      			if (!cur) continue;
+      			const options = [{name: cur, held: node.held, qi: node.qi + 1, src: node.qi}];
+      			if (node.held && node.held != cur) options.push({name: node.held, held: cur, qi: node.qi + 1, src: "hold"});
+      			else if (!node.held && seq[node.qi + 1]) options.push({name: seq[node.qi + 1], held: cur, qi: node.qi + 2, src: node.qi + 1});
+      			for (const o of options) grow(node, o.name, moves(node.rows, o.name, spawnx, spawny, 0, nospin), o.held, o.qi, 0, o.src, next);
+      			yield;
       		}
-      		if (next.length == 0) break;
-      		beam = prune(next);
+      		if (!next.length) break;
+      		const short = rank(next, Math.ceil(width * 1.6));
+      		for (const n of short) {refine(n); yield;}
+      		short.sort((a, b) => b.value - a.value);
+      		beam = short.slice(0, width);
+      		result.beam = beam;
+      		yield result;
       	}
-      	let best = beam[0].first;
-      	lastChain = beam[0].chain;
+      	result.done = true;
+      	return result;
+      }
+      function newJob(g, opt) {
+      	return {gen: search(g, opt), result: null, done: false};
+      }
+      function runJob(job, deadline) { // think until the deadline; always finishes at least the first ply
+      	while (!job.done && (!job.result || performance.now() < deadline)) {
+      		const step = job.gen.next();
+      		if (step.value) job.result = step.value;
+      		if (step.done) job.done = true;
+      		if (!job.result && performance.now() >= deadline) break;
+      	}
+      }
+      function finishJob(g, job, opt) { // turn the search result into inputs
+      	const result = job.result;
+      	lastBest = null;
+      	lastChain = null;
+      	if (!result || !result.beam.length) return ["drop"];
+      	const node = result.beam[0];
+      	let pick = node.root;
+      	lastChain = node.chain;
       	const shaky = !opt && g.shake > 0.01; // a shaking board doubles the odds of a misdrop
       	g.planShaken = shaky;
       	const slipRate = opt ? 0 : (levelMistake[g.cfg.level] || 0) * (shaky ? 2 : 1); // trainer hints (opt) are never flawed
       	if (slipRate > 0 && Math.random() < slipRate) {
       		// misjudgement: pick a decent but not best placement; easier levels choose from a wider, sloppier pool
-      		const pool = rootCands.filter(n => n.first !== best).sort((x, y) => y.value - x.value);
+      		const pool = result.first.filter(n => n.root !== pick).sort((x, y) => y.value - x.value);
       		const span = Math.min(pool.length, 2 + Math.round(slipRate * 20));
-      		if (span > 0) best = pool[Math.floor(Math.pow(Math.random(), 2) * span)].first;
+      		if (span > 0) {pick = pool[Math.floor(Math.pow(Math.random(), 2) * span)].root; lastChain = null;}
       	}
-      	lastBest = best;
-      	const out = [...(best.hold ? ["hold"] : []), ...best.path, "drop"];
+      	const rows = boardRows(g);
+      	const path = route(rows, pick.name, pick.x, pick.y, pick.rot, pick.move) || [];
+      	lastBest = {hold: pick.hold, path: path, cells: cellsOf(pick.name, pick.move), name: pick.name};
+      	const out = [...(pick.hold ? ["hold"] : []), ...path, "drop"];
       	if (slipRate > 0 && Math.random() < slipRate * 0.4) {
       		// fumble: one stray sideways input just before the drop, so the piece lands a column off
       		out.splice(out.length - 1, 0, Math.random() < 0.5 ? "left" : "right");
       	}
       	return out;
       }
+      function think(g, opt) { // search to completion (trainer hints)
+      	const normal = {...W};
+      	if (bw == 4) Object.assign(W, {combo: 60, feed: 10, brk: 10, brkChain: 0}); // the 4-wide trainer is about holding the combo
+      	const job = newJob(g, opt);
+      	runJob(job, Infinity);
+      	Object.assign(W, normal);
+      	return finishJob(g, job, opt);
+      }
+      const FRAME_BUDGET = 9; // ms of cpu thinking per frame, shared by every cpu
+      let spent = 0;
       function cpu(g, time) { // ai play
       	if (g.dead || !g.curr.name) return;
       	const period = 1000 / aiPps(g);
       	if (!g.plan) {
-      		if (thinkFrame == frameId) return; // one think per frame keeps many cpus smooth
-			thinkFrame = frameId;
-			g.plan = think(g);
-			g.lateRolled = false;
-      		g.born = time;
-      		const n = g.plan.length - 1;
-      		const r = g.plan.filter((a, i) => i > 0 && a == g.plan[i - 1] && (a == "left" || a == "right" || a == "down")).length;
-      		const budget = period * 0.6;
-      		const need = 20 * Math.max(n - r, 1) + 30 * r;
-      		if (need > budget) { // too slow to match pps: collapse repeated downs into one instant softdrop
-      			const out = [];
-      			let sd = false;
-      			for (const a of g.plan) {
-      				if (a == "down") {
-      					if (!sd) out.push("sdrop");
-      					sd = true;
-      				} else {out.push(a); sd = false;}
-      			}
-      			g.plan = out;
-      			const n2 = g.plan.length - 1;
-      			const r2 = g.plan.filter((a, i) => i > 0 && a == g.plan[i - 1] && (a == "left" || a == "right")).length;
-      			g.step = Math.min(100, Math.max(5, (budget - 30 * r2) / Math.max(n2 - r2, 1)));
-      		} else {
-      			g.step = Math.min(100, Math.max(20, (budget - 30 * r) / Math.max(n - r, 1)));
+      		if (thinkFrame != frameId) {thinkFrame = frameId; spent = 0;}
+      		if (!g.job) {updateDown(g); g.job = newJob(g); g.born = time; g.lateRolled = false;}
+      		const due = g.job.result && time >= g.born + period * 0.7; // out of time: play the best found so far
+      		if (!due && !g.job.done) {
+      			if (spent >= FRAME_BUDGET) return;
+      			const waiting = gs.filter(o => o.ai && !o.dead && !o.plan).length;
+      			const t0 = performance.now();
+      			runJob(g.job, t0 + Math.max(1.5, (FRAME_BUDGET - spent) / Math.max(1, waiting)));
+      			spent += performance.now() - t0;
+      			if (!g.job.done && !(g.job.result && time >= g.born + period * 0.7)) return;
       		}
-      		g.next = time + Math.min(150, period * 0.15);
+      		g.plan = finishJob(g, g.job);
+      		g.planAtk = planAttack(g);
+      		g.read = null;
+      		g.holdT = 0;
+      		g.job = null;
+      		const n = g.plan.length - 1;
+      		const budget = Math.max(period * 0.6 - (time - g.born), period * 0.15);
+      		g.quick = 20 * n > budget; // too slow to match pps: each soft drop run happens at once
+      		g.step = Math.min(100, Math.max(5, budget / Math.max(n, 1)));
+      		g.next = time + Math.min(100, period * 0.1);
       	}
       	if (time < g.next) return;
       	const input = g.plan[0];
       	if (input == "drop" && time < g.born + period) return;
+      	if (input == "drop" && g.planAtk > 0 && strikeHold(g, time)) return;
+      	if (input == "drop") endHold(g, time);
       	if (input == "drop" && g.shake > 0.01 && !g.planShaken && !g.lateRolled) { // started shaking mid-plan: same doubled misdrop odds
       		g.lateRolled = true;
       		if (Math.random() < (levelMistake[g.cfg.level] || 0)) {g.plan.unshift(Math.random() < 0.5 ? "left" : "right"); g.next = time + 20; return;}
       	}
       	g.plan.shift();
       	acts[input](g);
+      	if (input == "down" && g.quick) while (g.plan[0] == "down") {g.plan.shift(); acts.down(g);}
       	if (input == "drop") {
       		g.plan = null;
       		return;
@@ -1640,7 +2187,7 @@ function place(g) { // place down piece
       	const fs = (q.mercy ? 44 : Math.min(64, 26 + q.n * 2.5)) * Math.min(1.4, g.size / 24 + 0.4);
       	const x = q.mercy ? g.left + bw * g.size / 2 : g.left + q.ox * (g.u || 1); // MERCY is centered on the board
       	const y = g.top + brh * q.oy - easeOutCubic(t / life) * 26 * (A.on ? 1 : 0) * (g.u || 1); // drifts upward as it fades
-      	if (t < 420) { // keep the confetti coming, in whatever color the text is right now
+      	if (!q.noConfetti && t < 420) { // keep the confetti coming, in whatever color the text is right now
       		q.acc += g.fdt * (45 + q.n * 4);
       		const k = Math.floor(q.acc);
       		q.acc -= k;
@@ -2002,86 +2549,178 @@ function overmsg(win) { // end of round message
 function b2bSoundFor(n) {
 	return n < 2 ? "A1linesB2B" : n < 4 ? "A2linesB2B" : n < 8 ? "A4linesB2B" : n < 15 ? "A8linesB2B" : n < 24 ? "A15linesB2B" : n < 50 ? "A24linesB2B" : "A50linesB2B";
 }
-function drawB2BFlights(now) {
-	const keep = [];
-	for (const f of b2bFlights) {
-		const t = Math.max(0, Math.min(1, (now - f.born) / f.duration));
-		const e = t * t;
-		const x0 = f.from.left + bw * f.from.size / 2;
-		const y0 = f.from.top + bh * f.from.size / 2;
-		const x1 = f.to.left + bw * f.to.size / 2;
-		const y1 = f.to.top + bh * f.to.size / 2;
-		const x = x0 + (x1 - x0) * e;
-		const y = y0 + (y1 - y0) * e - Math.sin(Math.PI * t) * Math.min(70, Math.hypot(x1 - x0, y1 - y0) * 0.12);
-		if (t >= 1) {
-			if (!f.to.dead) {
+const surgeArt = {}; // glow and star images, drawn once so the flight costs almost nothing per frame
+function surgeSprites() {
+	if (surgeArt.star) return surgeArt;
+	const make = size => {const c = document.createElement("canvas"); c.width = c.height = size; return [c, c.getContext("2d")];};
+	const [glow, gc] = make(256);
+	const grad = gc.createRadialGradient(128, 128, 0, 128, 128, 128);
+	for (const [at, color] of [[0, "rgba(255,250,190,1)"], [0.18, "rgba(255,228,40,0.75)"], [0.45, "rgba(255,190,0,0.28)"], [1, "rgba(255,160,0,0)"]]) grad.addColorStop(at, color);
+	gc.fillStyle = grad;
+	gc.fillRect(0, 0, 256, 256);
+	const [star, sc] = make(192); // the star's points reach 64px from the middle, the rest is its halo
+	sc.translate(96, 96);
+	sc.beginPath();
+	for (let i = 0; i < 10; i++) {
+		const r = i % 2 ? 29 : 64;
+		const a = -Math.PI / 2 + i * Math.PI / 5;
+		sc.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+	}
+	sc.closePath();
+	sc.lineJoin = "round";
+	sc.shadowColor = "#ffd000";
+	sc.fillStyle = "#ffe81f";
+	for (const blur of [30, 14]) {sc.shadowBlur = blur; sc.fill();}
+	sc.shadowBlur = 0;
+	sc.lineWidth = 5;
+	sc.strokeStyle = "#fffbd0";
+	sc.stroke();
+	surgeArt.glow = glow;
+	surgeArt.star = star;
+	return surgeArt;
+}
+function surgeStar(x, y, r, angle, alpha) { // one star whose points reach r
+	if (alpha <= 0.01 || r <= 0.5) return;
+	const d = r * 3;
+	ctx.save();
+	ctx.globalAlpha = Math.min(1, alpha);
+	ctx.translate(x, y);
+	ctx.rotate(angle);
+	ctx.drawImage(surgeArt.star, -d / 2, -d / 2, d, d);
+	ctx.restore();
+}
+function surgeGlow(x, y, r, alpha) { // additive bloom
+	if (alpha <= 0.01) return;
+	ctx.save();
+	ctx.globalCompositeOperation = "lighter";
+	ctx.globalAlpha = Math.min(1, alpha);
+	ctx.drawImage(surgeArt.glow, x - r, y - r, r * 2, r * 2);
+	ctx.restore();
+}
+function surgeRadius(f) { // bigger with more lines, scaled to the boards on screen
+	const unit = Math.max(16, Math.min(34, Math.max(f.from.size, f.to.size)));
+	return unit * (1.3 + Math.min(2, Math.sqrt(f.n) * 0.34));
+}
+function surgeFit(f) { // shrink on the way into a smaller board
+	return Math.max(0.55, Math.min(1, f.to.size / f.from.size));
+}
+function surgePoint(f, t) { // an arc from the sender into the target's garbage meter
+	const x0 = f.from.left + bw * f.from.size / 2;
+	const y0 = f.from.top + bh * f.from.size / 2;
+	const x1 = f.to.left;
+	const waiting = Math.min(bh, f.to.pending.reduce((a, c) => a + c.n, 0));
+	const y1 = f.to.top + (bh - waiting) * f.to.size;
+	const mx = (x0 + x1) / 2;
+	const my = Math.max(surgeRadius(f), Math.min(y0, y1) - Math.min(220, 60 + Math.abs(x1 - x0) * 0.22));
+	const e = t * (0.45 + t * t * 0.55); // leaves quickly, then speeds into the board
+	const u = 1 - e;
+	return {x: u * u * x0 + 2 * u * e * mx + e * e * x1, y: u * u * y0 + 2 * u * e * my + e * e * y1};
+}
+let surgeHits = []; // landing bursts
+function stepB2BFlights(now) { // land the flights: this is when the lines join the pending garbage
+	b2bFlights = b2bFlights.filter(f => {
+		if (now - f.born < f.duration) return true;
+		if (!f.to.dead) {
+			const at = surgePoint(f, 1);
+			if (f.to.bolt) {
+				boltReceive(f.to, f.n); // convert the arriving B2B surge into lightning lines
+			} else {
+				f.to.pending.push({n: f.n, hole: f.hole});
+				boltReceive(f.to, f.n);
+				f.to.inAt = now;
 				hit(f.to, f.n, 3);
-				sound(b2bSoundFor(f.n), 1, ctx2.currentTime, 2.5);
 			}
-			continue;
+			f.to.b2bIn += f.n;
+			sound(b2bSoundFor(f.n), 1, ctx2.currentTime, 2.5);
+			surgeHits.push({x: at.x, y: at.y, r: surgeRadius(f) * surgeFit(f), born: now});
 		}
-		keep.push(f);
-		const size = (48 + Math.min(104, Math.sqrt(f.n) * 18)) * (0.88 + 0.12 * Math.sin(Math.PI * t));
+		return false;
+	});
+}
+function stepLightningFlights(now) { // lightning attacks are visual only; their garbage is applied immediately by send()
+	lightningFlights = lightningFlights.filter(f => now - f.born < f.duration);
+}
+function drawLightningFlights(now) {
+	for (const f of lightningFlights) {
+		const t = Math.max(0, Math.min(1, (now - f.born) / f.duration));
+		const head = surgePoint(f, t);
+		const r = surgeRadius(f) * (1 + (surgeFit(f) - 1) * t);
+		for (let k = 14; k >= 1; k--) {
+			const past = t - k * 0.028;
+			if (past <= 0) continue;
+			const at = surgePoint(f, past);
+			const spread = r * 0.5 * (k / 14);
+			const life = 1 - k / 15;
+			surgeStar(at.x + Math.sin(k * 12.9) * spread, at.y + Math.cos(k * 7.7) * spread, r * 0.48 * life + 2, k * 1.3 + now * 0.009, life);
+		}
+		surgeGlow(head.x, head.y, r * 4.5, 0.8);
+		surgeGlow(head.x, head.y, r * 2.2, 1);
 		ctx.save();
-		ctx.translate(x, y);
 		ctx.textAlign = "center";
 		ctx.textBaseline = "middle";
-		// A hot central flash, with stars continuously bursting outward (no orbit/ring).
-		ctx.globalAlpha = 0.24;
-		ctx.shadowColor = "#ffe600";
-		ctx.shadowBlur = 100 + size * 2.4;
-		ctx.fillStyle = "#fff36a";
-		ctx.beginPath();
-		ctx.arc(0, 0, size * 0.34, 0, Math.PI * 2);
-		ctx.fill();
-		ctx.globalAlpha = 1;
-		for (let i = 0; i < 34; i++) {
-			const cycle = 520;
-			const phase = ((now / cycle + i / 34) % 1);
-			const a = i * 2.399963 + Math.sin(i * 17.13) * 0.32;
-			const travel = 0.12 + phase * 1.85;
-			const sx = Math.cos(a) * size * travel;
-			const sy = Math.sin(a) * size * travel;
-			const starSize = (7 + (i % 5) * 2.4) * (0.55 + Math.min(1, f.n / 12) * 0.9);
-			ctx.save();
-			ctx.globalAlpha = Math.pow(1 - phase, 0.7);
-			ctx.translate(sx, sy);
-			ctx.rotate(a + phase * 1.8);
-			// Layered bloom: a broad golden haze plus a tight, hot yellow core.
-			ctx.shadowColor = "#ffdc00";
-			ctx.shadowBlur = 58 + starSize * 5.5;
-			ctx.strokeStyle = "rgba(255,245,100,0.85)";
-			ctx.lineWidth = Math.max(2, starSize * 0.22);
-			ctx.beginPath();
-			ctx.moveTo(-starSize * 2.3, 0);
-			ctx.lineTo(-starSize * 0.55, 0);
-			ctx.stroke();
-			ctx.font = `900 ${starSize * 2}px sans-serif`;
-			ctx.textAlign = "center";
-			ctx.textBaseline = "middle";
-			ctx.fillStyle = i % 4 === 0 ? "#ffffff" : "#fff36a";
-			ctx.fillText("★", 0, 0);
-			// A second, sharper glow makes each star pop through the bloom.
-			ctx.shadowColor = "#fff36a";
-			ctx.shadowBlur = 18 + starSize * 2.2;
-			ctx.fillText("★", 0, 0);
-			ctx.restore();
-		}
-		ctx.shadowColor = "#ffe600";
-		ctx.shadowBlur = 85 + size * 1.8;
 		ctx.lineJoin = "round";
-		ctx.lineWidth = Math.max(7, size * 0.17);
-		ctx.strokeStyle = "#ffe600";
-		ctx.font = `900 ${size}px Kanchenjunga, sans-serif`;
-		ctx.strokeText(String(f.n), 0, 1);
-		ctx.shadowBlur = 24;
-		ctx.fillStyle = "#050505";
-		ctx.fillText(String(f.n), 0, 1);
+		const fs = Math.max(1, r * (f.n > 99 ? 0.75 : f.n > 9 ? 0.95 : 1.15));
+		ctx.font = `900 ${fs}px Kanchenjunga, sans-serif`;
+		ctx.lineWidth = fs * 0.24;
+		ctx.shadowColor = "#ffe51f";
+		ctx.shadowBlur = r * 1.8;
+		ctx.strokeStyle = "#fff";
+		ctx.strokeText(String(f.n), head.x, head.y + r * 0.08);
+		ctx.fillStyle = "#000";
+		ctx.fillText(String(f.n), head.x, head.y + r * 0.08);
 		ctx.restore();
 	}
-	b2bFlights = keep;
+}
+function drawB2BFlights(now) {
+	if (!b2bFlights.length && !surgeHits.length) return;
+	surgeSprites();
+	for (const f of b2bFlights) {
+		const t = Math.max(0, Math.min(1, (now - f.born) / f.duration));
+		const r = surgeRadius(f) * (1 + (surgeFit(f) - 1) * t) * (A.on ? easeOutBack(Math.min(1, t * 4)) : 1);
+		const head = surgePoint(f, t);
+		for (let k = 14; k >= 1; k--) { // star trail
+			const past = t - k * 0.028;
+			if (past <= 0) continue;
+			const at = surgePoint(f, past);
+			const spread = r * 0.55 * (k / 14);
+			const life = 1 - k / 15;
+			surgeStar(at.x + Math.sin(k * 12.9) * spread, at.y + Math.cos(k * 7.7) * spread, r * 0.42 * life + 2, k * 1.3 + now * 0.006, life);
+		}
+		surgeGlow(head.x, head.y, r * 4.2, 0.65);
+		surgeGlow(head.x, head.y, r * 2.1, 0.85);
+		for (let i = 0; i < 6; i++) { // small stars circling the number
+			const a = now * 0.005 + i * Math.PI / 3;
+			const d = r * (1.45 + 0.15 * Math.sin(now * 0.012 + i * 2));
+			surgeStar(head.x + Math.cos(a) * d, head.y + Math.sin(a) * d, r * 0.27, -a * 2, 1);
+		}
+		surgeStar(head.x, head.y, r * 1.35, Math.sin(now * 0.004) * 0.18, 1);
+		ctx.save();
+		ctx.textAlign = "center";
+		ctx.textBaseline = "middle";
+		ctx.lineJoin = "round";
+		const fs = Math.max(1, r * (f.n > 99 ? 0.75 : f.n > 9 ? 0.95 : 1.15));
+		ctx.font = `900 ${fs}px Kanchenjunga, sans-serif`;
+		ctx.lineWidth = fs * 0.2;
+		ctx.strokeStyle = "#fff36a";
+		ctx.strokeText(String(f.n), head.x, head.y + r * 0.08);
+		ctx.fillStyle = "#050505";
+		ctx.fillText(String(f.n), head.x, head.y + r * 0.08);
+		ctx.restore();
+	}
+	surgeHits = surgeHits.filter(h => now - h.born < 420);
+	for (const h of surgeHits) {
+		const t = Math.max(0, (now - h.born) / 420);
+		const out = 1 - (1 - t) * (1 - t);
+		surgeGlow(h.x, h.y, h.r * (2.5 + 4 * out), 1 - t);
+		for (let i = 0; i < 12; i++) {
+			const a = i * Math.PI / 6 + (i % 2) * 0.26;
+			const d = h.r * (0.4 + (2.4 + (i % 3) * 0.6) * out);
+			surgeStar(h.x + Math.cos(a) * d, h.y + Math.sin(a) * d + h.r * 1.4 * t * t, h.r * 0.45 * (1 - t), a + t * 5, 1 - t * t);
+		}
+	}
 }
 function render(time) { // render board
+	syncBolts();
 	ctx.globalAlpha = 1;
 	updateRatingBox();
 	const cw = window.innerWidth;
@@ -2097,6 +2736,7 @@ function render(time) { // render board
 	}
 	frameId += 1;
 	if (tour && over && !tour.champ && performance.now() >= tour.nextAt) tourAdvance();
+	if (!expl) {stepB2BFlights(performance.now()); stepLightningFlights(performance.now());}
 	if (!over && !expl) {
 		const n = gs.length;
 		for (let k = 0; k < n; k++) { // rotate the order so no cpu always thinks first
@@ -2106,6 +2746,7 @@ function render(time) { // render board
 			else {inputstep(performance.now()); tick(g, time);}
 		}
 		for (const g of gs) mercyCheck(g, performance.now());
+		stepBolts(performance.now());
 		const alive = gs.filter(g => !g.dead);
 		for (const g of gs) {
 			if (g.dead && !g.diedAt) {
@@ -2148,7 +2789,9 @@ function render(time) { // render board
 	} else {
 		for (const g of gs) draw(g);
 	}
-	drawB2BFlights(performance.now());
+	for (const g of gs) drawBolt(g, performance.now());
+	drawB2BFlights(expl ? expl.at : performance.now());
+	drawLightningFlights(expl ? expl.at : performance.now());
 	{ // match stopwatch, top right; freezes when the round ends
 		const el = Math.max(0, ((over || (expl ? expl.at : performance.now())) - gs[0].startT) / 1000);
 		const mm = Math.floor(el / 60);
@@ -2400,20 +3043,20 @@ function render(time) { // render board
       	maxfx: 700 // max particles
       };
       const trash = {name: "garbage", sx: 0, sy: 0, rot: 0};
-      const levels = [
-      	{name: "Very Easy", look: 0, pps: 0.5, style: "flat"},
-      	{name: "Easy", look: 1, pps: 0.8, style: "flat"},
-      	{name: "Medium", look: 2, pps: 1, style: "flat"},
-      	{name: "Hard", look: 2, pps: 1.5, style: "tspin"},
-      	{name: "Very Hard", look: 3, pps: 1.5, style: "tspin"},
-      	{name: "Expert", look: 3, pps: 2, style: "tspin"},
-      	{name: "Master", look: 4, pps: 2.5, style: "allspin"},
-      	{name: "Grandmaster", look: 5, pps: 3, style: "allspin"},
-      	{name: "Impossible", look: 10, pps: 3.5, style: "free"},
-      	{name: "Inhumane", look: 15, pps: 4, style: "free"},
+      const levels = [ // look: pieces searched ahead, beam: lines of play kept, smart: weight on keeping spins/quads ready
+      	{name: "Very Easy", look: 0, beam: 1, pps: 0.5, smart: 0, nospin: true},
+      	{name: "Easy", look: 1, beam: 3, pps: 0.8, smart: 0, nospin: true},
+      	{name: "Medium", look: 2, beam: 5, pps: 1, smart: 0, nospin: true},
+      	{name: "Hard", look: 2, beam: 8, pps: 1.5, smart: 0.4},
+      	{name: "Very Hard", look: 3, beam: 10, pps: 1.5, smart: 0.6},
+      	{name: "Expert", look: 3, beam: 16, pps: 2, smart: 0.8},
+      	{name: "Master", look: 4, beam: 24, pps: 2.5, smart: 1},
+      	{name: "Grandmaster", look: 5, beam: 32, pps: 3, smart: 1},
+      	{name: "Impossible", look: 8, beam: 48, pps: 3.5, smart: 1},
+      	{name: "Inhumane", look: 12, beam: 64, pps: 4, smart: 1},
       ];
-      const levelMistake = [0.2, 0.15, 0.1, 0.08, 0.06, 0.04, 0.02, 0.008, 0, 0]; // chance per piece of a natural mistake; none at Impossible/Inhumane
-      const levelRatings = [100, 200, 400, 700, 900, 1200, 1600, 2000, 2500, 3000]; // rating of each cpu level
+      const levelMistake = [0.2, 0.175, 0.15, 0.1, 0.06, 0.03, 0.01, 0.005, 0, 0]; // chance per piece of a natural mistake; none at Impossible/Inhumane
+      const levelRatings = [100, 300, 500, 800, 1000, 1500, 2000, 2500, 3000, 4000]; // rating of each cpu level
       let rating = 0;
       let ratedGames = 0;
       let ratingDelta = 0;
@@ -2535,14 +3178,6 @@ function render(time) { // render board
       	if (t != ratingText) {box.innerHTML = t; ratingText = t;}
       }
       loadRating();
-      const styles = { // cpu stacking styles (boards wider than 4)
-      	flat: {name: "9-0", nospin: true, split: null, quad: 3.5, wellw: 1, iDebt: 0.8, height: 0.1, pocket: 0, pcap: 0, tslot: 0, setup: 0, preserve: 0, aB: 3, tB: 3}, // one fixed edge well, deliberate tetrises
-      	tspin: {name: "6-3 T-spin", split: 6 / 9, quad: 1.1, wellw: 1.1, iDebt: 0.9, height: 0.15, pocket: 0.35, pcap: 2, tslot: 4.2, setup: 1.1, preserve: 0.5, aB: 5, tB: 23}, // prioritize building and completing T-slots
-      	allspin: {name: "7-2 all-spin", split: 7 / 9, quad: 1.5, wellw: 2.1, iDebt: 2.8, height: 0.5, pocket: 4.8, pcap: 4, tslot: 2.2, setup: 1.35, preserve: 1.05, aB: 22, tB: 18}, // prioritize usable non-T caves while avoiding I-dependent wells
-      	free: {name: "freestyle", split: 6 / 9, quad: 1.1, wellw: 1.25, iDebt: 1.5, height: 0.3, pocket: 4.1, pcap: 5, tslot: 3.1, setup: 1.2, preserve: 0.6, aB: 24, tB: 22} // favor strong spin opportunities without forcing them
-      };
-      let sty = styles.flat;
-      let setupCache = new Map();
       let potCache = new Map();
       let lastBest = null;
       let lastChain = null; // linked list of the planned moves behind lastBest
@@ -2567,6 +3202,19 @@ function render(time) { // render board
 	{id: "solo", name: "Singleplayer", human: true}
 ];
 const setup = {mode: 0, target: "even", counts: {arena: 3, brawl: 4, tourney: 16}, w: bw, h: bh, spinall: false, forceAllBoards: false, comboAssist: false, trainer: false, pieces: Object.fromEntries(names.map(n => [n, true])), cpus: Array.from({length: 8}, () => ({level: 0, pps: levels[0].pps}))};
+function saveBag() { // remember the chosen pieces even after the tab is closed
+	try {localStorage.setItem("4wide-bag", JSON.stringify(setup.pieces));} catch (e) {}
+}
+function loadBag() {
+	try {
+		const d = JSON.parse(localStorage.getItem("4wide-bag"));
+		if (!d || typeof d != "object") return;
+		const next = {};
+		for (const n of names) next[n] = typeof d[n] == "boolean" ? d[n] : true;
+		if (names.some(n => next[n])) Object.assign(setup.pieces, next); // never load an empty bag
+	} catch (e) {}
+}
+loadBag();
 let gs = []; // every board in play
 let tour = null; // tournament state
 let thinkFrame = -1;
