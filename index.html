@@ -201,7 +201,7 @@ let lightningFlights = [];
 			load("Amusic", "4_music.mp3"),
 			load("Alightning", "4_LIGHTNING.mp3"),
 			load("Asuccess", "4_SUCCESS.mp3"),
-			load("Aattack", "attack.mp3")
+			load("Alightningattack", "4_lightning_attack.mp3")
     ])})();
 		function aic(bot) { // create game
 			return {
@@ -420,7 +420,7 @@ function passBolt(g) { // enough lines sent
 	const bonus = Math.floor(Math.pow(lightningLines, 0.75));
 	if (bonus > 0) {
 		send(g, bonus, 0, true);
-		if (boltHeard(g)) sound("Aattack", 1, ctx2.currentTime, g.vol);
+		if (boltHeard(g)) sound("Alightningattack", 1, ctx2.currentTime, g.vol);
 	}
 	if (boltHeard(g)) sound("Asuccess");
 }
