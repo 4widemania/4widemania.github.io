@@ -252,11 +252,11 @@ let lightningFlights = [];
 				startT: 0,
 				hist: [], hint: null, hintKey: "",
 				rate: 0,
-				bolt: null, b2bIn: 0, boltSent: 0, boltPct: 20, boltRecv: 0, boltHud: null,
+				got: 0, aim: null, lines: 0, countHud: {v: 0, at: -1e9, glide: 600}, bolt: null, b2bIn: 0, boltSent: 0, boltPct: 20, boltRecv: 0, boltHud: null,
 				down: false, placed: 0, lastPlaceAt: 0, ppsNow: 0, planAtk: 0, holdT: 0, heldMs: 0, holdDebt: false, read: null, readAt: 0
 			};
 		}
-function setgames(defs) { // create the boards for a round
+function setgames(defs, soloType) { // create the boards for a round
 	stopBolts();
 	const nc = defs.filter(d => d.cfg).length;
 	gs = defs.map(d => {
@@ -287,6 +287,7 @@ function setgames(defs) { // create the boards for a round
 	for (const g of gs) {g.startT = t0; g.rate = g.ai ? cpuRating(g.cfg) : 0;}
 	over = 0;
 	inp = newinp();
+	run = newRun(soloType, p);
 	for (const g of gs) spawn(g);
 	startMusic();
 }
@@ -301,7 +302,7 @@ function start() { // start game
 	const c = setup.cpus;
 	const n = setup.counts[m.id];
 	const bot = i => ({name: "CPU " + (i + 1), cfg: c[i]});
-	if (m.id == "solo") setgames([{name: "You"}]);
+	if (m.id == "solo") setgames([{name: "You"}], setup.solo);
 	else if (m.id == "duel") setgames([{name: "You"}, {name: "CPU", cfg: c[1]}]);
 	else if (m.id == "cvc") setgames([{name: "Left CPU", cfg: c[0]}, {name: "Right CPU", cfg: c[1]}]);
 	else if (m.id == "arena") setgames([{name: "You"}, ...Array.from({length: n}, (_, i) => bot(i))]);
@@ -364,9 +365,76 @@ function tourSkip() { // decide the current match by cpu strength (never one you
 	const [a, b] = gs;
 	(simWinner(a, b) == a ? b : a).dead = true;
 }
+// ---- singleplayer modes ----
+const SOLO_MODES = ["normal", "sprint", "cheese", "attack", "lightning"];
+const ATTACK_TIME = 120000; // ms to send as many lines as you can
+let run = null; // the singleplayer challenge being played (null in normal and against cpus)
+function cheeseRows() {return Math.max(1, Math.min(setup.cheese, setup.h - 3));}
+function newRun(type, g) { // set up the challenge on a fresh board
+	if (!type || type == "normal") return null;
+	const r = {type: type, goal: 0, tick: 0, done: false};
+	if (type == "sprint") r.goal = Math.round(400 / bw);
+	if (type == "cheese") {
+		r.goal = cheeseRows();
+		let hole = Math.floor(Math.random() * bw);
+		for (let y = bh - r.goal; y < bh; y++) {
+			g.board[y] = Array.from({length: bw}, (_, x) => x == hole ? null : trash);
+			hole = (hole + 1 + Math.floor(Math.random() * (bw - 1))) % bw; // never the same column twice in a row
+		}
+	}
+	return r;
+}
+function runTime(now=performance.now()) { // ms played; stops at the end of the round and during the trainer pause
+	const t = Math.max(0, (over || (expl ? expl.at : now)) - p.startT);
+	return run && run.type == "attack" ? Math.min(ATTACK_TIME, t) : t;
+}
+function clock(ms) {
+	const t = Math.floor(ms / 100) / 10, s = t % 60;
+	return `${Math.floor(t / 60)}:${s < 10 ? "0" : ""}${s.toFixed(1)}`;
+}
+function rowsLeft() {return p.board.filter(r => r.some(c => c === trash)).length;}
+function stepRun(now) { // feed the lightning mode and notice when the goal is reached
+	if (!run || p.dead) return;
+	const t = now - p.startT;
+	if (run.type == "lightning") {
+		while (run.tick < Math.floor(t / 1000)) { // every second: floor(sqrt(seconds played)) B2B lines
+			run.tick += 1;
+			const n = Math.floor(Math.sqrt(run.tick));
+			if (p.bolt) continue; // nothing comes in during a strike, and it isn't saved up for later
+			const from = {size: p.size, left: canvas.width * 0.82 - bw * p.size / 2, top: canvas.height * 0.3 - bh * p.size / 2}; // no sender: the stars come in from the right
+			b2bFlights.push({from: from, to: p, n: n, hole: Math.floor(Math.random() * bw), born: now, duration: 640, scale: 0.5});
+		}
+	}
+	else if (run.type == "sprint") run.done = p.lines >= run.goal;
+	else if (run.type == "cheese") run.done = rowsLeft() == 0;
+	else if (run.type == "attack") run.done = t >= ATTACK_TIME;
+}
+function drawRunStat(cx, y, u) { // what this mode is judged on, with its progress underneath
+	let big = clock(runTime()), small = "survived";
+	if (run.type == "sprint") small = `${Math.max(0, run.goal - p.lines)} lines left`;
+	else if (run.type == "cheese") small = `${rowsLeft()} rows left`;
+	else if (run.type == "attack") {big = String(p.sent); small = "lines sent";}
+	ctx.save();
+	ctx.textAlign = "center";
+	ctx.font = `900 ${Math.round(34 * u)}px Kanchenjunga, sans-serif`;
+	ctx.fillStyle = "#ffffff";
+	ctx.fillText(big, cx, y);
+	ctx.font = `bold ${Math.round(15 * u)}px Kanchenjunga, sans-serif`;
+	ctx.fillStyle = "#bdb7ff";
+	ctx.fillText(small, cx, y + 20 * u);
+	ctx.restore();
+}
+function runMsg(sub) { // end of round message for a challenge
+	const dead = !run.done;
+	if (run.type == "sprint") return dead ? ["GAME OVER", `${p.lines} of ${run.goal} lines   ${sub}`] : ["SPRINT COMPLETE", `time ${clock(runTime())}   ${sub}`];
+	if (run.type == "cheese") return dead ? ["GAME OVER", `${rowsLeft()} of ${run.goal} rows left   ${sub}`] : ["CHEESE CLEARED", `time ${clock(runTime())}   ${sub}`];
+	if (run.type == "attack") return [dead ? "GAME OVER" : "TIME!", `${p.sent} lines sent   ${sub}`];
+	return ["GAME OVER", `you survived ${clock(runTime())}   ${sub}`];
+}
 // ---- lightning strikes ----
 const BOLT_TIME = 60000; // ms to send enough lines
-const BOLT_TRIGGER = 200; // B2B lines received since the last lightning
+const BOLT_TRIGGER = 100; // B2B lines received since the last lightning: the next combo break starts it
+const BOLT_FORCE = 200; // ...and at this many it starts right away, combo or not
 let bolts = []; // lightnings running right now
 function boltFocus() { // the board you're focusing on (the marked cpu when nothing is shown large)
 	return view || tuned;
@@ -388,6 +456,7 @@ function boltReceive(g, n) {
 function startBolt(g) {
 	const sent = g.sent - g.boltSent; // lines sent since the last lightning ended
 	g.pending = []; // lightning clears all queued garbage
+	if (run && run.type == "lightning") b2bFlights = []; // ...and in lightning mode, whatever is still in the air
 	g.inAt = 0;
 	g.bolt = {g: g, at: performance.now(), base: g.sent, need: Math.max(1, Math.ceil(sent * g.boltPct / 100) + Math.ceil(g.boltRecv / 2)), src: null, gain: null};
 	g.boltHud = {text: "", at: 0, glide: 0};
@@ -420,7 +489,7 @@ function passBolt(g) { // enough lines sent
 	const bonus = Math.floor(Math.pow(lightningLines, 0.75));
 	if (bonus > 0) {
 		send(g, bonus, 0, true);
-		if (boltHeard(g)) sound("Alightningattack", 1, ctx2.currentTime, g.vol);
+		if (boltHeard(g)) sound("Alightningattack", 1, ctx2.currentTime, 2 * g.vol);
 	}
 	if (boltHeard(g)) sound("Asuccess");
 }
@@ -443,7 +512,8 @@ function flashbang() { // blinding white over the whole page, held, then slowly 
 	el.getAnimations().forEach(a => a.cancel());
 	el.animate([{opacity: 1, offset: 0}, {opacity: 1, offset: 0.3}, {opacity: 0.75, offset: 0.5}, {opacity: 0, offset: 1}], {duration: 3500, easing: "linear"});
 }
-function stepBolts(now) { // run out the clocks
+function stepBolts(now) { // force overdue lightnings, run out the clocks
+	for (const g of gs) if (!g.bolt && !g.dead && g.b2bIn >= BOLT_FORCE) startBolt(g);
 	for (const b of bolts.slice()) {
 		if (b.g.dead) endBolt(b.g);
 		else if (now - b.at >= BOLT_TIME) strike(b.g);
@@ -470,6 +540,10 @@ function syncBolts() { // every track keeps running in time, muted unless it's t
 		if (b.gain) b.gain.gain.value = b === heard ? 2.4 : 0;
 	}
 }
+function spikeLift(hud, now) { // snaps up 12px, glides back
+	const t = clamp01((now - hud.at) / hud.glide);
+	return 12 * (1 - t) * (1 - t);
+}
 function drawBolt(g, now) { // lightning countdown, or progress toward the next lightning
 	const b = g.bolt;
 	const u = Math.max(0.45, g.u || 1);
@@ -479,15 +553,20 @@ function drawBolt(g, now) { // lightning countdown, or progress toward the next 
 	if (appear.hold != "left") x += 4 * qs + 8 * u; // step past the queue and hold column
 	const bottom = g.top + brh;
 	const cx = x + 28 * u;
+	if (run && run.type != "lightning") {drawRunStat(cx, bottom - 20 * u, u); return;}
+	if (run) drawRunStat(cx, bottom - 175 * u, u);
 	if (!b) {
 		if (g.dead) return;
-		const progress = Math.min(BOLT_TRIGGER, Math.max(0, g.b2bIn || 0));
+		const progress = Math.max(0, g.b2bIn || 0);
+		const ch = g.countHud;
+		if (progress > ch.v) ch.at = now;
+		ch.v = progress;
 		ctx.save();
 		ctx.globalAlpha = 0.72;
 		ctx.textAlign = "center";
 		ctx.font = `900 ${Math.round(34 * u)}px Kanchenjunga, sans-serif`;
 		ctx.fillStyle = "#bdb7ff";
-		ctx.fillText(String(progress), cx, bottom - 20 * u);
+		ctx.fillText(String(progress), cx, bottom - 20 * u - spikeLift(ch, now));
 		ctx.font = `bold ${Math.round(15 * u)}px Kanchenjunga, sans-serif`;
 		ctx.fillStyle = "#85809f";
 		ctx.fillText(`/${BOLT_TRIGGER}`, cx, bottom);
@@ -499,8 +578,7 @@ function drawBolt(g, now) { // lightning countdown, or progress toward the next 
 	const text = tenths ? (Math.ceil(left * 10) / 10).toFixed(1) : String(Math.ceil(left));
 	const hud = g.boltHud;
 	if (text !== hud.text) {hud.text = text; hud.at = now; hud.glide = tenths ? 100 : 600;}
-	const t = clamp01((now - hud.at) / hud.glide);
-	const lift = 12 * (1 - t) * (1 - t); // snaps up 12px, glides back
+	const lift = spikeLift(hud, now);
 	const red = clamp01((60 - Math.ceil(left)) / 60);
 	const other = Math.round(255 * (1 - red));
 	ctx.save();
@@ -540,8 +618,9 @@ function recv(o, n, hole, b2b=0, from=null) { // receive normal garbage now; B2B
 		if (receivedNow > 0) boltReceive(o, receivedNow);
 	}
 	if (b2b > 0 && !flying) o.b2bIn += b2b;
-	if (flying) b2bFlights.push({from: from, to: o, n: b2b, hole: hole, born: now, duration: 640});
+	if (flying) b2bFlights.push({from: from, to: o, n: b2b, hole: hole, born: now, wind: b2b >= WIND_MIN, duration: b2b >= WIND_MIN ? 1500 : 640});
 }
+const WIND_MIN = 200; // B2B surges this big wind up backwards before they launch
 const MERCY_AFTER = 90000; // mercy rule only kicks in once the match is this old (ms)
 const MERCY_RATIO = 5; // lose when garbage piled up >= this many times what you've sent
 const MERCY_MIN = 10; // ...and at least this many lines, so a board that sent 0 isn't killed by a couple of lines
@@ -552,47 +631,47 @@ function piled(g) { // garbage stuck on you: pending + garbage rows already on t
 	return n;
 }
 function mercyCheck(g, now) { // too much garbage to ever recover from: automatic loss
-	if (g.dead || now - g.startT < MERCY_AFTER) return;
+	if (gs.length < 2 || g.dead || now - g.startT < MERCY_AFTER) return;
 	if (piled(g) < Math.max(MERCY_MIN, MERCY_RATIO * g.sent)) return;
 	g.dead = true;
 	g.mercy = true;
 	g.pop = {n: 0, mercy: true, perfect: false, born: now, ox: 0, oy: 0.4, rot: (Math.random() - 0.5) * 0.3, hue: 0, acc: 0};
 	popBurst(g, g.pop, 20, false);
 }
-function send(g, n, b2b=0, lightning=false) {
-	const total = n + b2b;
-	if (total <= 0) return;
+function leastGot(g) { // g's living opponents that have received the least garbage
 	const fs = gs.filter(o => o !== g && !o.dead);
-	if (fs.length == 0) return;
-	const hole = () => Math.floor(Math.random() * bw);
-	if (setup.target == "high" && fs.length > 1) {
-		let best = [];
-		let hi = -1;
-		for (const o of fs) {
-			const h = stackh(o);
-			if (h > hi) {hi = h; best = [o];}
-			else if (h == hi) best.push(o);
-		}
-		for (const o of best) {
-			const h = hole();
-			recv(o, n, h, b2b, g);
-			if (lightning) lightningFlights.push({from: g, to: o, n: n, hole: h, born: performance.now(), duration: 640});
-		}
-		return;
+	const low = Math.min(...fs.map(o => o.got));
+	return fs.filter(o => o.got == low);
+}
+function aimOf(g) { // the one player g's next attack goes to: kept until it dies or someone else has received less
+	const low = leastGot(g);
+	if (!low.includes(g.aim)) g.aim = low[Math.floor(Math.random() * low.length)] || null;
+	return g.aim;
+}
+function targetsOf(g) { // everyone g's next attack would hit
+	const fs = gs.filter(o => o !== g && !o.dead);
+	if (fs.length <= 1) return fs;
+	if (setup.target == "high") {
+		const hi = Math.max(...fs.map(stackh));
+		return fs.filter(o => stackh(o) == hi);
 	}
-	const each = Math.floor(total / fs.length);
-	const extra = total % fs.length;
-	let normalLeft = n;
-	shuffle(fs.slice()).forEach((o, i) => {
-		const k = each + (i < extra ? 1 : 0);
-		if (k <= 0) return;
-		const normal = Math.min(k, normalLeft);
-		const bonus = k - normal;
-		normalLeft -= normal;
-		const h = hole();
-		recv(o, normal, h, bonus, g);
-		if (lightning) lightningFlights.push({from: g, to: o, n: k, hole: h, born: performance.now(), duration: 640});
-	});
+	return [aimOf(g)];
+}
+function targetNote() { // "3 players targeting you", only while more than 2 players are left
+	const alive = gs.filter(o => !o.dead);
+	const f = p && !p.ai && !p.dead && (!view || view === p) ? p : boltFocus();
+	if (alive.length <= 2 || !f || f.dead) return "";
+	const n = alive.filter(o => o !== f && targetsOf(o).includes(f)).length;
+	return `${n} ${n == 1 ? "player" : "players"} targeting ${f === p && !p.ai ? "you" : f.name}`;
+}
+function send(g, n, b2b=0, lightning=false) {
+	if (n + b2b <= 0) return;
+	for (const o of targetsOf(g)) {
+		const h = Math.floor(Math.random() * bw);
+		o.got += n + b2b;
+		recv(o, n, h, b2b, g);
+		if (lightning) lightningFlights.push({from: g, to: o, n: n + b2b, hole: h, born: performance.now(), duration: 640});
+	}
 }
 function setlevel(cfg, i) { // set ai level
       	cfg.level = Math.min(levels.length - 1, Math.max(0, i));
@@ -606,7 +685,10 @@ function setlevel(cfg, i) { // set ai level
 	const rs = [{type: "mode"}];
 	if (m.id == "duel") rs.push({type: "skill", cpu: 1, label: "CPU skill"}, {type: "pps", cpu: 1, label: "CPU speed"});
 	else if (m.id == "cvc") rs.push({type: "skill", cpu: 0, label: "Left CPU skill"}, {type: "pps", cpu: 0, label: "Left CPU speed"}, {type: "skill", cpu: 1, label: "Right CPU skill"}, {type: "pps", cpu: 1, label: "Right CPU speed"});
-	else if (m.id != "solo") {
+	else if (m.id == "solo") {
+		rs.push({type: "solo"});
+		if (setup.solo == "cheese") rs.push({type: "cheese"});
+	} else {
 		rs.push({type: "count"});
 		if (m.id == "tourney") rs.push({type: "note"});
 		else {
@@ -666,9 +748,9 @@ function setlevel(cfg, i) { // set ai level
       	}
       	return false;
       }
-      function b2bPayout(b2b) { // lines the B2B chain sends when it resets: (b2b-1)^2
+      function b2bPayout(b2b) { // lines the B2B chain sends when it resets: ceil((b2b-1)^1.65)
       	const k = Math.max(0, b2b - 1);
-      	return k * k;
+      	return Math.ceil(Math.pow(k, 1.65));
       }
       function power(lines, combo, spin) { // # of lines sent
       	let c = (lines - 1 + combo / 20 + (spin ? 1 : 0)) * (0.5 + combo / 2);
@@ -725,6 +807,7 @@ function setlevel(cfg, i) { // set ai level
       		return 0;
       	}
       	const lines = c;
+      	g.lines += lines;
       	burst(g, gone, lines);
       	g.combo += 1;
       	let b2bBonus = 0;
@@ -1440,10 +1523,10 @@ function place(g) { // place down piece
       }
       function bestRead(g, atk, now) { // the opponent this attack would hurt most
       	const foes = gs.filter(o => o !== g && !o.dead);
-      	const share = setup.target == "high" ? atk : Math.ceil(atk / Math.max(1, foes.length));
+      	const marks = setup.target == "high" || !foes.length ? foes : [aimOf(g)]; // evenly spread sends it all to one player
       	let best = {v: 0, kill: false};
-      	for (const f of foes) {
-      		const r = foeRead(f, share, now, persOf(g));
+      	for (const f of marks) {
+      		const r = foeRead(f, atk, now, persOf(g));
       		if (r.kill) return r;
       		if (r.v > best.v) best = r;
       	}
@@ -2398,6 +2481,8 @@ function place(g) { // place down piece
 		const cfg = setup.cpus[row.cpu];
 		let text = "Start";
 		if (row.type == "mode") text = `Mode:  < ${m.name} >`;
+		else if (row.type == "solo") text = `Game:  < ${setup.solo} >`;
+		else if (row.type == "cheese") text = `Garbage rows:  < ${cheeseRows()} >`;
 		else if (row.type == "count") text = `${m.label}:  < ${setup.counts[m.id]} >`;
 		else if (row.type == "target") text = `Garbage target:  < ${setup.target == "even" ? "evenly spread" : "highest stack"} >`;
 		else if (row.type == "cpu") text = `CPU ${row.cpu + 1}:  < ${levels[cfg.level].name} >  ${cfg.pps.toFixed(1)} PPS`;
@@ -2539,7 +2624,7 @@ function overmsg(win) { // end of round message
 		if (!p.ai && win) return [win == p ? "YOU ADVANCE" : "YOU ARE ELIMINATED", win == p ? "next match starting soon  (Space: now)" : "the tournament goes on  (Space: continue)"];
 		return [win ? `${win.name} ADVANCES` : "DRAW - REMATCH", "next match starting soon  (Space: now)"];
 	}
-	if (m.id == "solo") return ["GAME OVER", sub];
+	if (m.id == "solo") return run ? runMsg(sub) : ["GAME OVER", sub];
 	if (!win) return ["DRAW", sub];
 	if (m.id == "duel") return [win == p ? "YOU WIN" : "YOU LOSE", sub];
 	if (m.id == "cvc") return [win == gs[0] ? "LEFT CPU WINS" : "RIGHT CPU WINS", sub];
@@ -2599,10 +2684,18 @@ function surgeGlow(x, y, r, alpha) { // additive bloom
 }
 function surgeRadius(f) { // bigger with more lines, scaled to the boards on screen
 	const unit = Math.max(16, Math.min(34, Math.max(f.from.size, f.to.size)));
-	return unit * (1.3 + Math.min(2, Math.sqrt(f.n) * 0.34));
+	return unit * (1.3 + Math.min(2, Math.sqrt(f.n) * 0.34)) * (f.scale || 1);
 }
 function surgeFit(f) { // shrink on the way into a smaller board
 	return Math.max(0.55, Math.min(1, f.to.size / f.from.size));
+}
+function surgeProgress(f, t) { // how far along the arc a surge is (negative: pulled back behind the sender)
+	if (!f.wind) return t * (0.45 + t * t * 0.55); // leaves quickly, then speeds into the board
+	const PULL = 0.22, back = 0.55, launch = 0.74; // wind back, strain, then slingshot
+	if (t < back) {const k = t / back; return -PULL * (1 - (1 - k) * (1 - k));}
+	if (t < launch) return -PULL - 0.02 * (t - back) / (launch - back);
+	const k = (t - launch) / (1 - launch);
+	return -PULL - 0.02 + (1 + PULL + 0.02) * k * k * k;
 }
 function surgePoint(f, t) { // an arc from the sender into the target's garbage meter
 	const x0 = f.from.left + bw * f.from.size / 2;
@@ -2612,9 +2705,12 @@ function surgePoint(f, t) { // an arc from the sender into the target's garbage 
 	const y1 = f.to.top + (bh - waiting) * f.to.size;
 	const mx = (x0 + x1) / 2;
 	const my = Math.max(surgeRadius(f), Math.min(y0, y1) - Math.min(220, 60 + Math.abs(x1 - x0) * 0.22));
-	const e = t * (0.45 + t * t * 0.55); // leaves quickly, then speeds into the board
+	const e = surgeProgress(f, t);
 	const u = 1 - e;
-	return {x: u * u * x0 + 2 * u * e * mx + e * e * x1, y: u * u * y0 + 2 * u * e * my + e * e * y1};
+	const x = u * u * x0 + 2 * u * e * mx + e * e * x1, y = u * u * y0 + 2 * u * e * my + e * e * y1;
+	if (!f.wind) return {x: x, y: y};
+	const pad = surgeRadius(f); // never wind up off the screen
+	return {x: Math.min(canvas.width - pad, Math.max(pad, x)), y: Math.min(canvas.height - pad, Math.max(pad, y))};
 }
 let surgeHits = []; // landing bursts
 function stepB2BFlights(now) { // land the flights: this is when the lines join the pending garbage
@@ -2631,7 +2727,7 @@ function stepB2BFlights(now) { // land the flights: this is when the lines join 
 				hit(f.to, f.n, 3);
 			}
 			f.to.b2bIn += f.n;
-			sound(b2bSoundFor(f.n), 1, ctx2.currentTime, 2.5);
+			sound(b2bSoundFor(f.n), 1, ctx2.currentTime, f.scale ? 1 : 2.5); // the every-second ones stay quieter
 			surgeHits.push({x: at.x, y: at.y, r: surgeRadius(f) * surgeFit(f), born: now});
 		}
 		return false;
@@ -2640,34 +2736,90 @@ function stepB2BFlights(now) { // land the flights: this is when the lines join 
 function stepLightningFlights(now) { // lightning attacks are visual only; their garbage is applied immediately by send()
 	lightningFlights = lightningFlights.filter(f => now - f.born < f.duration);
 }
+function boltPath(a, b, sway, depth) { // jagged line from a to b by repeatedly kicking midpoints sideways
+	let pts = [a, b];
+	for (let d = 0; d < depth; d++) {
+		const next = [pts[0]];
+		for (let i = 1; i < pts.length; i++) {
+			const p0 = pts[i - 1], p1 = pts[i];
+			const dx = p1.x - p0.x, dy = p1.y - p0.y, len = Math.hypot(dx, dy) || 1;
+			const off = (Math.random() - 0.5) * sway;
+			next.push({x: (p0.x + p1.x) / 2 - dy / len * off, y: (p0.y + p1.y) / 2 + dx / len * off}, p1);
+		}
+		pts = next;
+		sway *= 0.55;
+	}
+	return pts;
+}
+function makeBolt(a, b) { // one flicker frame: the main channel plus forks splitting off it
+	const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
+	const main = boltPath(a, b, len * 0.28, 6);
+	const forks = [];
+	for (let i = 0; i < 6; i++) {
+		const at = Math.floor((0.1 + 0.8 * Math.random()) * (main.length - 1));
+		const from = main[at];
+		const ang = Math.atan2(dy, dx) + (Math.random() < 0.5 ? -1 : 1) * (0.35 + Math.random() * 0.6);
+		const reach = len * (0.08 + Math.random() * 0.18);
+		forks.push({at: at / (main.length - 1), pts: boltPath(from, {x: from.x + Math.cos(ang) * reach, y: from.y + Math.sin(ang) * reach}, reach * 0.4, 4)});
+	}
+	return {main: main, forks: forks};
+}
+function strokeBolt(pts, upto, width, color, blur) { // draw the first part of a jagged line, thinning toward its tip
+	const n = Math.max(1, Math.ceil((pts.length - 1) * upto));
+	ctx.strokeStyle = color;
+	ctx.shadowBlur = blur;
+	const parts = 4;
+	for (let k = 0; k < parts; k++) {
+		const lo = Math.floor(n * k / parts), hi = Math.floor(n * (k + 1) / parts);
+		if (hi <= lo) continue;
+		ctx.lineWidth = width * (1 - 0.14 * k);
+		ctx.beginPath();
+		ctx.moveTo(pts[lo].x, pts[lo].y);
+		for (let i = lo + 1; i <= hi; i++) ctx.lineTo(pts[i].x, pts[i].y);
+		ctx.stroke();
+	}
+}
 function drawLightningFlights(now) {
+	if (!lightningFlights.length) return;
+	surgeSprites();
 	for (const f of lightningFlights) {
 		const t = Math.max(0, Math.min(1, (now - f.born) / f.duration));
-		const head = surgePoint(f, t);
-		const r = surgeRadius(f) * (1 + (surgeFit(f) - 1) * t);
-		for (let k = 14; k >= 1; k--) {
-			const past = t - k * 0.028;
-			if (past <= 0) continue;
-			const at = surgePoint(f, past);
-			const spread = r * 0.5 * (k / 14);
-			const life = 1 - k / 15;
-			surgeStar(at.x + Math.sin(k * 12.9) * spread, at.y + Math.cos(k * 7.7) * spread, r * 0.48 * life + 2, k * 1.3 + now * 0.009, life);
-		}
-		surgeGlow(head.x, head.y, r * 4.5, 0.8);
-		surgeGlow(head.x, head.y, r * 2.2, 1);
+		const a = surgePoint(f, 0), b = surgePoint(f, 1);
+		const frame = Math.floor((now - f.born) / 55); // the channel jumps to a new shape as it flickers
+		if (!f.bolt || frame !== f.frame) {f.bolt = makeBolt(a, b); f.frame = frame;}
+		const grow = clamp01(t / 0.18); // the leader races to the target
+		const fade = t < 0.6 ? 1 : 1 - (t - 0.6) / 0.4;
+		const flick = frame % 3 == 1 ? 0.6 : 1;
+		const r = surgeRadius(f) * surgeFit(f);
+		const w = Math.max(2.5, r * 0.2);
 		ctx.save();
+		ctx.globalAlpha = Math.max(0, fade * flick);
+		ctx.lineCap = "round";
+		ctx.lineJoin = "round";
+		ctx.shadowColor = "#fffdd0";
+		for (const fk of f.bolt.forks) {
+			if (grow <= fk.at) continue;
+			strokeBolt(fk.pts, clamp01((grow - fk.at) * 4), w * 0.4, "#fffdd0", r * 0.7);
+		}
+		strokeBolt(f.bolt.main, grow, w * 2.2, "rgba(255, 253, 208, 0.3)", r * 1.6);
+		strokeBolt(f.bolt.main, grow, w, "#fffdd0", r * 0.9);
+		strokeBolt(f.bolt.main, grow, w * 0.35, "#ffffff", 0);
+		ctx.restore();
+		surgeGlow(a.x, a.y, r * 2, fade * 0.7);
+		if (grow < 1) continue;
+		surgeGlow(b.x, b.y, r * 4, fade * flick); // flash where it strikes
+		ctx.save();
+		ctx.globalAlpha = Math.max(0, fade);
 		ctx.textAlign = "center";
 		ctx.textBaseline = "middle";
 		ctx.lineJoin = "round";
-		const fs = Math.max(1, r * (f.n > 99 ? 0.75 : f.n > 9 ? 0.95 : 1.15));
+		const fs = Math.max(12, r);
 		ctx.font = `900 ${fs}px Kanchenjunga, sans-serif`;
 		ctx.lineWidth = fs * 0.24;
-		ctx.shadowColor = "#ffe51f";
-		ctx.shadowBlur = r * 1.8;
-		ctx.strokeStyle = "#fff";
-		ctx.strokeText(String(f.n), head.x, head.y + r * 0.08);
-		ctx.fillStyle = "#000";
-		ctx.fillText(String(f.n), head.x, head.y + r * 0.08);
+		ctx.strokeStyle = "#000";
+		ctx.strokeText(String(f.n), b.x, b.y - fs);
+		ctx.fillStyle = "#fffdd0";
+		ctx.fillText(String(f.n), b.x, b.y - fs);
 		ctx.restore();
 	}
 }
@@ -2678,6 +2830,10 @@ function drawB2BFlights(now) {
 		const t = Math.max(0, Math.min(1, (now - f.born) / f.duration));
 		const r = surgeRadius(f) * (1 + (surgeFit(f) - 1) * t) * (A.on ? easeOutBack(Math.min(1, t * 4)) : 1);
 		const head = surgePoint(f, t);
+		if (f.wind && t > 0.55 && t < 0.74) { // straining at the end of the wind-up
+			head.x += Math.sin(now * 0.09) * r * 0.12;
+			head.y += Math.cos(now * 0.11) * r * 0.12;
+		}
 		for (let k = 14; k >= 1; k--) { // star trail
 			const past = t - k * 0.028;
 			if (past <= 0) continue;
@@ -2746,6 +2902,7 @@ function render(time) { // render board
 			else {inputstep(performance.now()); tick(g, time);}
 		}
 		for (const g of gs) mercyCheck(g, performance.now());
+		stepRun(performance.now());
 		stepBolts(performance.now());
 		const alive = gs.filter(g => !g.dead);
 		for (const g of gs) {
@@ -2764,7 +2921,7 @@ function render(time) { // render board
 			}
 		}
 		const solo = modes[setup.mode].id == "solo";
-		if (solo ? p.dead : alive.length <= 1) { // round just ended
+		if (solo ? p.dead || (run && run.done) : alive.length <= 1) { // round just ended
 			over = performance.now();
 			stopMusic();
 			if (alive.length == 1) alive[0].place = 1;
@@ -2794,12 +2951,13 @@ function render(time) { // render board
 	drawLightningFlights(expl ? expl.at : performance.now());
 	{ // match stopwatch, top right; freezes when the round ends
 		const el = Math.max(0, ((over || (expl ? expl.at : performance.now())) - gs[0].startT) / 1000);
-		const mm = Math.floor(el / 60);
-		const ss = el - mm * 60;
+		const shown = run && run.type == "attack" ? Math.max(0, ATTACK_TIME / 1000 - el) : el;
+		const mm = Math.floor(shown / 60);
+		const ss = shown - mm * 60;
 		ctx.save();
 		ctx.textAlign = "right";
 		ctx.font = "bold 22px Kanchenjunga";
-		ctx.fillStyle = el * 1000 >= MERCY_AFTER ? "#ff98e6" : "#bdb7ff"; // tinted once mercy rule is live
+		ctx.fillStyle = gs.length > 1 && el * 1000 >= MERCY_AFTER ? "#ff98e6" : "#bdb7ff"; // tinted once mercy rule is live
 		ctx.fillText(`${mm}:${ss < 10 ? "0" : ""}${ss.toFixed(1)}`, canvas.width - 14, 26);
 		ctx.restore();
 	}
@@ -2814,6 +2972,8 @@ function render(time) { // render board
 			const foe = gs.find(g => g.ai && g !== view) || gs.find(g => g !== view);
 			ctx.fillText(`TOURNAMENT   Round ${tour.round} of ${tour.rounds}   ${tour.winners.length + (tour.matches.length - tour.mi) * 2} players left${foe && foe.ai ? `   vs ${foe.name} - ${levels[foe.cfg.level].name}` : ""}`, cw / 2, ch - 10);
 		} else ctx.fillText(`${gs.filter(g => !g.dead).length} of ${gs.length} alive   target: ${setup.target == "even" ? "evenly spread" : "highest stack"}`, cw / 2, ch - 10);
+		const note = targetNote();
+		if (note) {ctx.font = "bold 18px Kanchenjunga"; ctx.fillText(note, cw / 2, 50);}
 	} else if (!L.grid) {
 		const mid = L.mid;
 		const brh = L.brh;
@@ -2843,7 +3003,7 @@ function render(time) { // render board
 		const m = modes[setup.mode];
 		const alive = gs.filter(g => !g.dead).length;
 		ctx.font = "bold 20px Kanchenjunga";
-		ctx.fillText(m.id == "solo" ? "SINGLEPLAYER" : `${m.name.toUpperCase()}   ${alive} of ${gs.length} alive   target: ${setup.target == "even" ? "evenly spread" : "highest stack"}`, cw / 2, 24);
+		ctx.fillText(m.id == "solo" ? "SINGLEPLAYER" + (run ? " - " + run.type.toUpperCase() : "") : `${m.name.toUpperCase()}   ${alive} of ${gs.length} alive   target: ${setup.target == "even" ? "evenly spread" : "highest stack"}${targetNote() ? "   " + targetNote() : ""}`, cw / 2, 24);
 		ctx.font = "15px Kanchenjunga";
 		ctx.fillText(m.id == "solo" ? "R restart   M menu" : `1-0 skill   - = speed (Shift: ±1)   ${keylabel(keys.cpu)} switch cpu (> marks it)   R restart   M menu${setup.spinall ? "   everything is a spin" : ""}`, cw / 2, ch - 8);
 		for (const g of gs) {
@@ -3201,7 +3361,7 @@ function render(time) { // render board
 	{id: "tourney", name: "Tournament", human: false, min: 2, max: 64, label: "CPUs"},
 	{id: "solo", name: "Singleplayer", human: true}
 ];
-const setup = {mode: 0, target: "even", counts: {arena: 3, brawl: 4, tourney: 16}, w: bw, h: bh, spinall: false, forceAllBoards: false, comboAssist: false, trainer: false, pieces: Object.fromEntries(names.map(n => [n, true])), cpus: Array.from({length: 8}, () => ({level: 0, pps: levels[0].pps}))};
+const setup = {mode: 0, target: "even", counts: {arena: 3, brawl: 4, tourney: 16}, solo: "normal", cheese: 10, w: bw, h: bh, spinall: false, forceAllBoards: false, comboAssist: false, trainer: false, pieces: Object.fromEntries(names.map(n => [n, true])), cpus: Array.from({length: 8}, () => ({level: 0, pps: levels[0].pps}))};
 function saveBag() { // remember the chosen pieces even after the tab is closed
 	try {localStorage.setItem("4wide-bag", JSON.stringify(setup.pieces));} catch (e) {}
 }
@@ -3559,6 +3719,8 @@ let frameId = 0;
 		} else if (key == "ArrowLeft" || key == "ArrowRight") {
 			const d = key == "ArrowLeft" ? -1 : 1;
 			if (row.type == "mode") setup.mode = (setup.mode + d + modes.length) % modes.length;
+			else if (row.type == "solo") {setup.solo = SOLO_MODES[(SOLO_MODES.indexOf(setup.solo) + d + SOLO_MODES.length) % SOLO_MODES.length];}
+			else if (row.type == "cheese") setup.cheese = Math.max(1, Math.min(setup.h - 3, cheeseRows() + d * (event.shiftKey ? 5 : 1)));
 			else if (row.type == "count") setup.counts[m.id] = Math.min(m.max, Math.max(m.min, setup.counts[m.id] + d * (event.shiftKey ? 5 : 1)));
 			else if (row.type == "target") setup.target = setup.target == "even" ? "high" : "even";
 			else if (row.type == "skill") setlevel(cfg, cfg.level + d);
