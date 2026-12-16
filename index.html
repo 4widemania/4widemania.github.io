@@ -128,6 +128,15 @@
         transition: opacity 0.2s;
         pointer-events: none;
       }
+
+      #net .net-settings {display:grid;grid-template-columns:1fr 1fr;gap:7px 12px;margin:8px 0 12px;text-align:left}
+      #net .net-setting {display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0;font-size:14px}
+      #net .net-setting > span {opacity:.85}
+      #net .net-setting > div {display:flex;align-items:center;gap:5px}
+      #net .net-setting b {min-width:24px;text-align:center;color:#fff}
+      #net .net-setting button {margin:0;padding:5px 9px;font-size:14px;white-space:nowrap}
+      #net .net-settings > .net-setting > button {padding:5px 8px;font-size:13px}
+      @media(max-width:520px) {#net .box{padding:16px 14px;min-width:0} #net .net-settings{grid-template-columns:1fr}}
     </style>
   </head>
   <body>
@@ -3932,7 +3941,18 @@ let frameId = 0;
       	return u.toString();
       }
       function netBotCount() { // CPUs that will play, given the host's settings and the room size
-      	return Math.min(((NET.settings && NET.settings.cpus) || []).length, Math.max(0, 8 - NET.players.length));
+      	const count = NET.host == NET.id ? setup.counts.online : ((NET.settings && NET.settings.cpus) || []).length;
+      	return Math.min(count || 0, Math.max(0, 8 - NET.players.length));
+      }
+      function netChangeSetting(a, el) { // host-only live lobby settings
+      	if (NET.host != NET.id) return;
+      	if (a == "game") setup.onlineMode = setup.onlineMode == "lightning" ? "normal" : "lightning";
+      	else if (a == "cpus") setup.counts.online = Math.max(0, Math.min(7, setup.counts.online + (+el.dataset.d)));
+      	else if (a == "width") setup.w = Math.max(4, Math.min(20, setup.w + (+el.dataset.d)));
+      	else if (a == "height") setup.h = Math.max(8, Math.min(40, setup.h + (+el.dataset.d)));
+      	else if (a == "target") setup.target = setup.target == "high" ? "even" : "high";
+      	else if (a == "spin") setup.spinall = !setup.spinall;
+      	if (a != "bag") {netSend({t: "cfg", s: netSettings()}); netRender();}
       }
       function netRender() {
       	if (!NET.ui) return;
@@ -3950,19 +3970,28 @@ let frameId = 0;
       	} else if (NET.view == "count") {
       		h = `<h2>GET READY</h2><div class="big">${NET.count}</div><div class="sub">${NET.players.length} players</div>`;
       	} else {
-      		const s = NET.settings || {};
+      		const s = host ? netSettings() : (NET.settings || {});
       		const list = NET.players.map(x => `<li${x.id == NET.id ? " class=\"me\"" : ""}>${x.id == NET.host ? "&#9733; " : ""}${netEsc(x.name)}${x.id == NET.id ? " (you)" : ""}</li>`).join("");
       		const nb = netBotCount();
-      		const info = `${s.mode == "lightning" ? "lightning" : "normal"} mode, ${nb} CPU${nb == 1 ? "" : "s"}, board ${s.w || 4} x ${s.h || 24}, target: ${s.target == "high" ? "highest stack" : "evenly spread"}${s.spin ? ", everything is a spin" : ""}`;
+      		const setting = (label, value, action, disabled=false) => `<div class="net-setting"><span>${label}</span><div><button data-a="${action}" data-d="-1"${disabled || !host ? " disabled" : ""}>−</button><b>${value}</b><button data-a="${action}" data-d="1"${disabled || !host ? " disabled" : ""}>+</button></div></div>`;
+      		const info = `${s.mode == "lightning" ? "lightning" : "normal"} mode, ${nb} CPUs, board ${s.w || 4} x ${s.h || 24}, target: ${s.target == "high" ? "highest stack" : "evenly spread"}${s.spin ? ", everything is a spin" : ""}`;
       		h = `<h2>ROOM <span class="code">${netEsc(NET.code)}</span></h2>
       <div class="row"><button data-a="copy">Copy invite link</button></div>
       <ul class="pl">${list || "<li>connecting...</li>"}</ul>
+      ${host ? `<div class="sub">GAME SETTINGS</div>
+      <div class="net-settings">
+      <div class="net-setting"><span>Game type</span><button data-a="game">${s.mode == "lightning" ? "Lightning" : "Normal"}</button></div>
+      ${setting("CPUs", nb, "cpus", NET.players.length >= 8)}
+      ${setting("Board width", s.w, "width")}
+      ${setting("Board height", s.h, "height")}
+      <div class="net-setting"><span>Target</span><button data-a="target">${s.target == "high" ? "Highest stack" : "Evenly spread"}</button></div>
+      <div class="net-setting"><span>All spins</span><button data-a="spin">${s.spin ? "On" : "Off"}</button></div>
+      </div>` : ""}
       <div class="sub">${host ? "Bag (click to change)" : "Bag"}</div>
-      <div class="bag">${names.map(n => `<button data-a="bag" data-n="${n}" class="${(s.pieces || names.join("")).includes(n) ? "on" : "off"}"${host ? "" : " disabled"}>${n}</button>`).join("")}</div>
-      <div class="sub">${netEsc(NET.status) || (NET.phase == "playing" && !NET.match ? "a round is in progress, you join the next one" : host ? (NET.players.length + nb < 2 ? "waiting for someone to join, or add CPUs in the menu (need 2 players or more)" : `ready when you are<br>${info}`) : `waiting for the host to start<br>${info}`)}</div>
+      <div class="bag">${names.map(n => `<button data-a="bag" data-n="${n}" class="${(s.pieces || names.join(" ")).includes(n) ? "on" : "off"}"${host ? "" : " disabled"}>${n}</button>`).join("")}</div>
+      <div class="sub">${netEsc(NET.status) || (NET.phase == "playing" && !NET.match ? "a round is in progress, you join the next one" : host ? (NET.players.length + nb < 2 ? "waiting for someone to join (need 2 players or more)" : `ready when you are<br>${info}`) : `waiting for the host to start<br>${info}`)}</div>
       <div class="err">${netEsc(NET.err)}</div>
-      <div class="row">${host ? `<button data-a="start"${NET.players.length + nb < 2 ? " disabled" : ""}>Start game</button>` : ""}<button data-a="leave" class="quiet">Leave room</button><button data-a="close" class="quiet">Hide</button></div>
-      ${host ? "<div class=\"sub small\">Game type, CPUs, board size, target and pieces come from your menu settings. Change them in the menu, then hide this window and reopen it.</div>" : ""}`;
+      <div class="row">${host ? `<button data-a="start"${NET.players.length + nb < 2 ? " disabled" : ""}>Start game</button>` : ""}<button data-a="leave" class="quiet">Leave room</button><button data-a="close" class="quiet">Hide</button></div>`;
       	}
       	netEl.innerHTML = `<div class="box">${h}</div>`;
       }
@@ -3976,9 +4005,11 @@ let frameId = 0;
       		netConnect(code, name);
       	} else if (a == "start") {
       		if (NET.host == NET.id && NET.players.length + netBotCount() >= 2) {NET.err = ""; netSend({t: "start", s: netSettings()});}
+      	} else if (["game", "cpus", "width", "height", "target", "spin"].includes(a)) {
+      		netChangeSetting(a, el);
       	} else if (a == "bag") { // host: switch a piece in or out of everyone's bag
       		const i = names.indexOf(el && el.dataset && el.dataset.n);
-      		if (NET.host == NET.id && i >= 0) {bagt(i); netSend({t: "cfg", s: netSettings()});}
+      		if (NET.host == NET.id && i >= 0) {bagt(i); netSend({t: "cfg", s: netSettings()}); netRender();}
       	} else if (a == "copy") {
       		const link = netInvite();
       		if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(link).then(() => netToast("Invite link copied"), () => prompt("Copy this invite link:", link));
