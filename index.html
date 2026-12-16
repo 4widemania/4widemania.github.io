@@ -46,12 +46,96 @@
         65% {transform: scale(0.92) translateY(0);}
         100% {transform: scale(1) translateY(0);}
       }
+          #net {
+        position: fixed;
+        inset: 0;
+        z-index: 20;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: rgba(10, 0, 30, 0.82);
+        font: 17px Kanchenjunga, sans-serif;
+        color: #bdb7ff;
+      }
+      #net[hidden] {display: none;}
+      #net .box {
+        background: #120038;
+        border: 2px solid #2a0a6b;
+        border-radius: 14px;
+        padding: 22px 28px;
+        min-width: 320px;
+        max-width: 92vw;
+        box-shadow: 0 0 40px rgba(0, 0, 0, 0.7);
+        text-align: center;
+      }
+      #net h2 {margin: 0 0 14px; font-size: 34px; letter-spacing: 1px;}
+      #net .code {color: #fff; letter-spacing: 4px;}
+      #net label {display: block; text-align: left; margin: 10px 0; font-size: 14px;}
+      #net input {
+        display: block;
+        width: 100%;
+        box-sizing: border-box;
+        margin-top: 4px;
+        padding: 9px 10px;
+        border: 2px solid #2a0a6b;
+        border-radius: 8px;
+        background: #03000f;
+        color: #fff;
+        font: bold 18px Kanchenjunga, sans-serif;
+      }
+      #net input:focus {outline: none; border-color: #bdb7ff;}
+      #net details {margin: 10px 0; text-align: left; font-size: 14px;}
+      #net details input {font-size: 14px;}
+      #net summary {cursor: pointer;}
+      #net button {
+        margin: 6px 4px 0;
+        padding: 9px 18px;
+        border: 2px solid #bdb7ff;
+        border-radius: 8px;
+        background: #2a0a6b;
+        color: #fff;
+        font: bold 17px Kanchenjunga, sans-serif;
+        cursor: pointer;
+      }
+      #net button:hover:not(:disabled) {background: #3a14a0;}
+      #net button:disabled {opacity: 0.4; cursor: default;}
+      #net button.quiet {background: transparent; border-color: #2a0a6b; color: #bdb7ff;}
+      #net .row {display: flex; justify-content: center; flex-wrap: wrap;}
+      #net .pl {list-style: none; margin: 14px 0; padding: 0; text-align: left;}
+      #net .pl li {padding: 6px 12px; border-radius: 6px; background: #1a0050; margin: 4px 0; font-weight: bold; color: #fff;}
+      #net .pl li.me {background: #2a0a6b;}
+      #net .sub {margin: 8px 0; line-height: 1.4;}
+      #net .small {font-size: 13px; opacity: 0.7;}
+      #net .err {min-height: 18px; margin: 6px 0; color: #ff8888; font-size: 14px;}
+      #net .big {font-size: 120px; font-weight: bold; color: #fff; line-height: 1.1;}
+      #net .bag {display: flex; justify-content: center; flex-wrap: wrap; gap: 4px; margin-bottom: 8px;}
+      #net .bag button {margin: 0; padding: 6px 0; width: 38px; font-size: 16px;}
+      #net .bag button.off {opacity: 0.3; background: transparent;}
+      #net .bag button:disabled {cursor: default;}
+      #net .bag button.on:disabled {opacity: 1;}
+      #toast {
+        position: fixed;
+        left: 50%;
+        bottom: 28px;
+        transform: translateX(-50%);
+        z-index: 30;
+        padding: 10px 18px;
+        border-radius: 10px;
+        background: #2a0a6b;
+        color: #fff;
+        font: bold 17px Kanchenjunga, sans-serif;
+        opacity: 0;
+        transition: opacity 0.2s;
+        pointer-events: none;
+      }
     </style>
   </head>
   <body>
     <canvas id="game"></canvas>
     <div id="ratingbox"></div>
     <div id="flashbang" style="position:fixed;inset:0;background:#fff;opacity:0;pointer-events:none;z-index:2147483647"></div>
+    <div id="net" hidden></div>
+    <div id="toast"></div>
     <script>
       const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
       const ctx2 = new (window.AudioContext || window.webkitAudioContext)();
@@ -260,8 +344,11 @@ function setgames(defs, soloType) { // create the boards for a round
 	stopBolts();
 	const nc = defs.filter(d => d.cfg).length;
 	gs = defs.map(d => {
-		const g = aic(!!d.cfg);
-		g.cfg = d.cfg || null;
+		const g = aic(!!d.cfg || !!d.remote);
+		g.cfg = d.cfg || (d.remote ? {level: 0, pps: 1} : null);
+		g.remote = !!d.remote;
+		g.pid = d.pid || null;
+		g.bot = !!d.bot;
 		g.name = d.name;
 		g.ent = d.ent || null;
 		if (d.cfg) g.vol = 0.5 / Math.sqrt(Math.max(1, nc - 1));
@@ -272,6 +359,7 @@ function setgames(defs, soloType) { // create the boards for a round
 		for (const g of gs) if (g.ai) {const m = /(\d+)/.exec(g.name); g.pers = persFor(m ? +m[1] - 1 : k); k++;}
 	}
 	p = gs.find(g => !g.ai) || gs[0];
+	if (NET.match && !p.ai) {p.bag = []; p.bag.rng = mulberry32(NET.seed); bagf(p.bag);} // everyone online draws the same pieces
 	tuned = gs.find(g => g.ai) || gs[0];
 	view = p.ai ? null : p; // the board shown large
 	confetti = [];
@@ -282,6 +370,7 @@ function setgames(defs, soloType) { // create the boards for a round
 	celebrateFor = 0;
 	unrated = false;
 	unrated = bw == 4 && (setup.comboAssist || setup.trainer);
+	if (NET.match) unrated = true; // online rounds never change your CPU rating
 	potCache = new Map();
 	const t0 = performance.now();
 	for (const g of gs) {g.startT = t0; g.rate = g.ai ? cpuRating(g.cfg) : 0;}
@@ -292,6 +381,8 @@ function setgames(defs, soloType) { // create the boards for a round
 	startMusic();
 }
 function start() { // start game
+	if (modes[setup.mode].id == "online") {netOpen(); return;}
+	if (NET.ws) netClose(); // an offline game leaves the online room
 	bw = setup.w;
 	bh = setup.h;
 	full = (1 << bw) - 1;
@@ -457,6 +548,7 @@ function startBolt(g) {
 	const sent = g.sent - g.boltSent; // lines sent since the last lightning ended
 	g.pending = []; // lightning clears all queued garbage
 	if (run && run.type == "lightning") b2bFlights = []; // ...and in lightning mode, whatever is still in the air
+	else if (NET.light) b2bFlights = b2bFlights.filter(f => !(f.feed && f.to === g)); // online lightning: the feed that is still in the air
 	g.inAt = 0;
 	g.bolt = {g: g, at: performance.now(), base: g.sent, need: Math.max(1, Math.ceil(sent * g.boltPct / 100) + Math.ceil(g.boltRecv / 2)), src: null, gain: null};
 	g.boltHud = {text: "", at: 0, glide: 0};
@@ -513,7 +605,7 @@ function flashbang() { // blinding white over the whole page, held, then slowly 
 	el.animate([{opacity: 1, offset: 0}, {opacity: 1, offset: 0.3}, {opacity: 0.75, offset: 0.5}, {opacity: 0, offset: 1}], {duration: 3500, easing: "linear"});
 }
 function stepBolts(now) { // force overdue lightnings, run out the clocks
-	for (const g of gs) if (!g.bolt && !g.dead && g.b2bIn >= BOLT_FORCE) startBolt(g);
+	for (const g of gs) if (!g.remote && !g.bolt && !g.dead && g.b2bIn >= BOLT_FORCE) startBolt(g);
 	for (const b of bolts.slice()) {
 		if (b.g.dead) endBolt(b.g);
 		else if (now - b.at >= BOLT_TIME) strike(b.g);
@@ -631,7 +723,7 @@ function piled(g) { // garbage stuck on you: pending + garbage rows already on t
 	return n;
 }
 function mercyCheck(g, now) { // too much garbage to ever recover from: automatic loss
-	if (gs.length < 2 || g.dead || now - g.startT < MERCY_AFTER) return;
+	if (gs.length < 2 || g.dead || g.remote || now - g.startT < MERCY_AFTER) return;
 	if (piled(g) < Math.max(MERCY_MIN, MERCY_RATIO * g.sent)) return;
 	g.dead = true;
 	g.mercy = true;
@@ -655,6 +747,7 @@ function targetsOf(g) { // everyone g's next attack would hit
 		const hi = Math.max(...fs.map(stackh));
 		return fs.filter(o => stackh(o) == hi);
 	}
+	if (g.remote) return fs.filter(o => o.pid && o.pid == g.netAim); // who that player is aiming at, as they reported it
 	return [aimOf(g)];
 }
 function targetNote() { // "3 players targeting you", only while more than 2 players are left
@@ -669,6 +762,7 @@ function send(g, n, b2b=0, lightning=false) {
 	for (const o of targetsOf(g)) {
 		const h = Math.floor(Math.random() * bw);
 		o.got += n + b2b;
+		if (NET.match && (g === p || g.bot) && o.remote) netAttack(g, o, n, b2b, h, lightning);
 		recv(o, n, h, b2b, g);
 		if (lightning) lightningFlights.push({from: g, to: o, n: n + b2b, hole: h, born: performance.now(), duration: 640});
 	}
@@ -688,6 +782,10 @@ function setlevel(cfg, i) { // set ai level
 	else if (m.id == "solo") {
 		rs.push({type: "solo"});
 		if (setup.solo == "cheese") rs.push({type: "cheese"});
+	} else if (m.id == "online") {
+		rs.push({type: "online"}, {type: "onmode"}, {type: "count"}, {type: "target"});
+		for (let i = 0; i < setup.counts.online; i++) rs.push({type: "cpu", cpu: i});
+		if (setup.counts.online) rs.push({type: "randomize"});
 	} else {
 		rs.push({type: "count"});
 		if (m.id == "tourney") rs.push({type: "note"});
@@ -697,7 +795,7 @@ function setlevel(cfg, i) { // set ai level
 			rs.push({type: "randomize"});
 		}
 	}
-	rs.push({type: "width"}, {type: "height"}, {type: "spin"}, ...(setup.w == 4 ? [{type: "assist"}, {type: "trainer"}] : []), {type: "boards"}, {type: "pieces"}, {type: "controls"}, {type: "start"});
+	rs.push({type: "width"}, {type: "height"}, {type: "spin"}, ...(setup.w == 4 && m.id != "online" ? [{type: "assist"}, {type: "trainer"}] : []), {type: "boards"}, {type: "pieces"}, {type: "controls"}, {type: "start"});
 	return rs;
 }
       function immobile(g, matrix=g.curr.matrix, x=g.curr.x, y=g.curr.y) { // immobile check
@@ -838,10 +936,10 @@ function setlevel(cfg, i) { // set ai level
       return lines;
       }
       function assistOn(g) { // infinite combo assist: human boards, width 4 only
-      	return !g.ai && bw == 4 && setup.comboAssist;
+      	return !g.ai && !NET.match && bw == 4 && setup.comboAssist;
       }
       function trainOn(g) { // trainer: human boards, width 4 only
-      	return !g.ai && bw == 4 && setup.trainer;
+      	return !g.ai && !NET.match && bw == 4 && setup.trainer;
       }
       function repeatBad(pre, x) { // would x make a piece 3x in a row, or a pair 3x in a row
       	const n = pre.length;
@@ -1355,9 +1453,9 @@ function place(g) { // place down piece
       		}
       	}
       }
-      function shuffle(arr) { // fisher-yates algorithm
+      function shuffle(arr, rnd = Math.random) { // fisher-yates algorithm
       	for (let i = arr.length - 1; i > 0; i--) {
-      		const j = Math.floor(Math.random() * (i + 1));
+      		const j = Math.floor(rnd() * (i + 1));
       		[arr[i], arr[j]] = [arr[j], arr[i]];
       	}
       	return arr;
@@ -1368,7 +1466,7 @@ function place(g) { // place down piece
       }
       function bagf(bag) { // maintain bag
       	const pool = bagp();
-      	while (bag.length < 16) bag.push(...shuffle(pool.slice()));
+      	while (bag.length < 16) bag.push(...shuffle(pool.slice(), bag.rng || Math.random));
       	return bag;
       }
       function bagt(i) { // change pieces in bag
@@ -2482,6 +2580,7 @@ function place(g) { // place down piece
 		let text = "Start";
 		if (row.type == "mode") text = `Mode:  < ${m.name} >`;
 		else if (row.type == "solo") text = `Game:  < ${setup.solo} >`;
+		else if (row.type == "onmode") text = `Game:  < ${setup.onlineMode} >`;
 		else if (row.type == "cheese") text = `Garbage rows:  < ${cheeseRows()} >`;
 		else if (row.type == "count") text = `${m.label}:  < ${setup.counts[m.id]} >`;
 		else if (row.type == "target") text = `Garbage target:  < ${setup.target == "even" ? "evenly spread" : "highest stack"} >`;
@@ -2497,6 +2596,7 @@ function place(g) { // place down piece
 		else if (row.type == "trainer") text = `Trainer:  < ${setup.trainer ? "on" : "off"} >`;
 		else if (row.type == "boards") text = `Force all boards visible:  < ${setup.forceAllBoards ? "on" : "off"} >`;
 		else if (row.type == "anim") text = `Animations:  < ${A.name} >`;
+		else if (row.type == "online") text = NET.ws ? `Online:  room ${NET.code} - press Enter to open` : "Online:  press Enter to create or join a room";
 		else if (row.type == "controls") text = "Settings  >";
 		if (i == sel) {
 			ctx.fillStyle = "#2a0a6b";
@@ -2619,6 +2719,7 @@ function place(g) { // place down piece
 function overmsg(win) { // end of round message
 	const m = modes[setup.mode];
 	const sub = "press R to restart or M for the menu";
+	if (NET.match) return netOver(win);
 	if (tour) {
 		if (tour.champ) return [tour.champ.human ? "YOU WIN THE TOURNAMENT" : `${tour.champ.name} (${levels[tour.champ.cfg.level].name}) WINS THE TOURNAMENT`, "press R for a new tournament or M for the menu"];
 		if (!p.ai && win) return [win == p ? "YOU ADVANCE" : "YOU ARE ELIMINATED", win == p ? "next match starting soon  (Space: now)" : "the tournament goes on  (Space: continue)"];
@@ -2718,6 +2819,7 @@ function stepB2BFlights(now) { // land the flights: this is when the lines join 
 		if (now - f.born < f.duration) return true;
 		if (!f.to.dead) {
 			const at = surgePoint(f, 1);
+			if (f.visual) {surgeHits.push({x: at.x, y: at.y, r: surgeRadius(f) * surgeFit(f), born: now}); return false;} // online lightning: just the picture of the stars on a board that is not mine
 			if (f.to.bolt) {
 				boltReceive(f.to, f.n); // convert the arriving B2B surge into lightning lines
 			} else {
@@ -2898,10 +3000,12 @@ function render(time) { // render board
 		for (let k = 0; k < n; k++) { // rotate the order so no cpu always thinks first
 			const g = gs[(k + frameId) % n];
 			if (g.dead) continue;
+			if (g.remote) continue; // driven by the network, not by us
 			if (g.ai) cpu(g, time);
 			else {inputstep(performance.now()); tick(g, time);}
 		}
 		for (const g of gs) mercyCheck(g, performance.now());
+		netStep(performance.now());
 		stepRun(performance.now());
 		stepBolts(performance.now());
 		const alive = gs.filter(g => !g.dead);
@@ -2966,7 +3070,7 @@ function render(time) { // render board
 	ctx.fillStyle = "#bdb7ff";
 	if (L.focused) {
 		ctx.font = "bold 24px Kanchenjunga";
-		ctx.fillText(view === p ? "YOUR BOARD" : `WATCHING ${view.name}${view.ai ? " - " + levels[view.cfg.level].name : ""}`, cw / 2, 28);
+		ctx.fillText(view === p ? "YOUR BOARD" : `WATCHING ${view.name}${view.ai && !view.remote ? " - " + levels[view.cfg.level].name : ""}`, cw / 2, 28);
 		ctx.font = "15px Kanchenjunga";
 		if (tour) {
 			const foe = gs.find(g => g.ai && g !== view) || gs.find(g => g !== view);
@@ -2977,14 +3081,14 @@ function render(time) { // render board
 	} else if (!L.grid) {
 		const mid = L.mid;
 		const brh = L.brh;
-		const bots = gs.filter(g => g.ai);
+		const bots = gs.filter(g => g.ai && !g.remote);
 		const extra = [];
 		if (tour) {
 			extra.push(`Round ${tour.round} of ${tour.rounds}`, `Match ${tour.cur + 1} of ${tour.matches.length}`, `${tour.winners.length + (tour.matches.length - tour.mi) * 2} players left`);
 			if (tour.byes.length) extra.push(`Bye: ${tour.byes.map(e => e.name).join(", ")}`);
 		}
 		ctx.font = "bold 32px Kanchenjunga";
-		ctx.fillText(tour ? "TOURNAMENT" : modes[setup.mode].id == "solo" ? "SINGLEPLAYER" : bots.length > 1 ? "CPU VS CPU" : "VS CPU", mid, ch - brh + 40);
+		ctx.fillText(NET.match ? "ONLINE" : tour ? "TOURNAMENT" : modes[setup.mode].id == "solo" ? "SINGLEPLAYER" : bots.length > 1 ? "CPU VS CPU" : "VS CPU", mid, ch - brh + 40);
 		ctx.font = "16px Kanchenjunga";
 		extra.forEach((t, i) => ctx.fillText(t, mid, ch - brh + 68 + i * 22));
 		const y0 = ch - brh + 80 + extra.length * 22 + (extra.length ? 10 : 0);
@@ -2997,7 +3101,7 @@ function render(time) { // render board
 			ctx.fillText(`${aiPps(g).toFixed(1)} PPS, looks ${lv.look} ahead`, mid, y + 25);
 		});
 		ctx.font = "16px Kanchenjunga";
-		const hints = ["1-0  skill", "- = speed (Shift: ±1)", ...(bots.length > 1 ? [keylabel(keys.cpu) + "  switch cpu"] : []), tour ? "R  new tournament" : "R  restart", "M  menu", ...(tour ? ["S  skip match", "Space  next match"] : []), ...(setup.spinall ? ["everything is a spin"] : []), ...(bagp().length < names.length ? [`bag: ${bagp().join(" ")}`] : [])];
+		const hints = NET.match ? ["R  rematch (host)", "M  lobby"] : ["1-0  skill", "- = speed (Shift: ±1)", ...(bots.length > 1 ? [keylabel(keys.cpu) + "  switch cpu"] : []), tour ? "R  new tournament" : "R  restart", "M  menu", ...(tour ? ["S  skip match", "Space  next match"] : []), ...(setup.spinall ? ["everything is a spin"] : []), ...(bagp().length < names.length ? [`bag: ${bagp().join(" ")}`] : [])];
 		hints.forEach((h, i) => ctx.fillText(h, mid, y0 + bots.length * 60 + 20 + i * 25));
 	} else {
 		const m = modes[setup.mode];
@@ -3005,13 +3109,13 @@ function render(time) { // render board
 		ctx.font = "bold 20px Kanchenjunga";
 		ctx.fillText(m.id == "solo" ? "SINGLEPLAYER" + (run ? " - " + run.type.toUpperCase() : "") : `${m.name.toUpperCase()}   ${alive} of ${gs.length} alive   target: ${setup.target == "even" ? "evenly spread" : "highest stack"}${targetNote() ? "   " + targetNote() : ""}`, cw / 2, 24);
 		ctx.font = "15px Kanchenjunga";
-		ctx.fillText(m.id == "solo" ? "R restart   M menu" : `1-0 skill   - = speed (Shift: ±1)   ${keylabel(keys.cpu)} switch cpu (> marks it)   R restart   M menu${setup.spinall ? "   everything is a spin" : ""}`, cw / 2, ch - 8);
+		ctx.fillText(m.id == "solo" ? "R restart   M menu" : NET.match ? "R rematch (host)   M lobby" : `1-0 skill   - = speed (Shift: ±1)   ${keylabel(keys.cpu)} switch cpu (> marks it)   R restart   M menu${setup.spinall ? "   everything is a spin" : ""}`, cw / 2, ch - 8);
 		for (const g of gs) {
-			const lv = g.ai ? levels[g.cfg.level] : null;
+			const lv = g.ai && !g.remote ? levels[g.cfg.level] : null;
 			ctx.globalAlpha = g.dead ? 0.5 : 1;
 			ctx.font = `bold ${Math.round(Math.max(10, 15 * g.u))}px Kanchenjunga`;
-			ctx.fillStyle = g == tuned ? "#ffffff" : "#bdb7ff";
-			const t = (g == tuned ? "> " : "") + g.name + (lv ? ` - ${lv.name} ${aiPps(g).toFixed(1)} PPS` : "") + (g.dead ? ` (#${g.place})` : "");
+			ctx.fillStyle = g == tuned && !NET.match ? "#ffffff" : "#bdb7ff";
+			const t = (g == tuned && !NET.match ? "> " : "") + g.name + (lv ? ` - ${lv.name} ${aiPps(g).toFixed(1)} PPS` : "") + (g.dead ? ` (#${g.place})` : "");
 			ctx.fillText(t, g.left + g.size * bw / 2, g.labelY);
 		}
 		ctx.globalAlpha = 1;
@@ -3359,7 +3463,8 @@ function render(time) { // render board
 	{id: "arena", name: "You vs CPUs", human: true, min: 2, max: 7, label: "Opponents"},
 	{id: "brawl", name: "CPU brawl", human: false, min: 2, max: 8, label: "CPUs"},
 	{id: "tourney", name: "Tournament", human: false, min: 2, max: 64, label: "CPUs"},
-	{id: "solo", name: "Singleplayer", human: true}
+	{id: "solo", name: "Singleplayer", human: true},
+	{id: "online", name: "Online", human: true, min: 0, max: 7, label: "CPUs"}
 ];
 const setup = {mode: 0, target: "even", counts: {arena: 3, brawl: 4, tourney: 16}, solo: "normal", cheese: 10, w: bw, h: bh, spinall: false, forceAllBoards: false, comboAssist: false, trainer: false, pieces: Object.fromEntries(names.map(n => [n, true])), cpus: Array.from({length: 8}, () => ({level: 0, pps: levels[0].pps}))};
 function saveBag() { // remember the chosen pieces even after the tab is closed
@@ -3697,10 +3802,466 @@ let frameId = 0;
       		else if (row.type == "back") screen = "settings";
       	}
       }
+      // ================= ONLINE MULTIPLAYER (Cloudflare Worker + Durable Object) =================
+      // Every player simulates their own board. Boards of the other players are mirrored from the snapshots the
+      // server relays, and garbage attacks travel as small messages. All players share one seed, so everyone gets
+      // the same piece order.
+      const NET_URL = "wss://server.4widemania.workers.dev";
+      const NET = {ws: null, id: null, host: null, code: "", name: "", server: "", players: [], phase: "lobby", settings: null, match: false, seed: 0, prev: null, ui: false, view: "connect", count: 0, cd: 0, hb: 0, lastSend: 0, lastFull: 0, lastPlaced: -1, lastBoard: "", light: false, quitAt: 0, err: "", status: "", toastT: 0};
+      try {NET.name = localStorage.getItem("4wide-name") || ""; NET.server = localStorage.getItem("4wide-server") || "";} catch (e) {}
+      try {const q = new URLSearchParams(location.search); if (q.get("server")) NET.server = q.get("server");} catch (e) {}
+      if (!NET.server) NET.server = NET_URL;
+      setup.counts.online = 0; // CPUs in an online room (the host's browser plays them)
+      setup.onlineMode = "normal"; // or "lightning"
+      const netEl = document.getElementById("net");
+      const netToastEl = document.getElementById("toast");
+      const NETC = {O: "O", T: "T", S: "S", Z: "Z", L: "L", J: "J", I: "I", U: "U", UL: "V"};
+      const NETN = {O: "O", T: "T", S: "S", Z: "Z", L: "L", J: "J", I: "I", U: "U", V: "UL"};
+      function mulberry32(a) { // small seeded random generator: same seed, same piece order for everyone
+      	return function () {
+      		a |= 0; a = a + 0x6D2B79F5 | 0;
+      		let t = Math.imul(a ^ a >>> 15, 1 | a);
+      		t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      		return ((t ^ t >>> 14) >>> 0) / 4294967296;
+      	};
+      }
+      function netEsc(s) {return String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"}[c]));}
+      function netToast(text) {
+      	netToastEl.textContent = text;
+      	netToastEl.style.opacity = 1;
+      	clearTimeout(NET.toastT);
+      	NET.toastT = setTimeout(() => {netToastEl.style.opacity = 0;}, 2600);
+      }
+      function netCleanCode(s) {return String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);}
+      function netRandCode() {
+      	const a = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+      	let s = "";
+      	for (let i = 0; i < 5; i++) s += a[Math.floor(Math.random() * a.length)];
+      	return s;
+      }
+      function netServer() { // the websocket address to use, or "" while it is still the placeholder
+      	let s = String(NET.server || "").trim().replace(/\/+$/, "");
+      	s = s.replace(/^http/i, "ws");
+      	if (s && !/^wss?:\/\//i.test(s)) s = "wss://" + s;
+      	return /4widemania/i.test(s) ? "" : s;
+      }
+      function netSend(m) {
+      	if (NET.ws && NET.ws.readyState == 1) NET.ws.send(JSON.stringify(m));
+      }
+      function netConnect(code, name) {
+      	const base = netServer();
+      	if (!base) {NET.err = "Paste the address of your server first (see Server below)."; netRender(); return;}
+      	netClose(true);
+      	NET.code = code;
+      	NET.name = name;
+      	NET.err = "";
+      	NET.status = "connecting...";
+      	NET.view = "lobby";
+      	try {
+      		localStorage.setItem("4wide-name", name);
+      		if (NET.server.trim() != NET_URL) localStorage.setItem("4wide-server", NET.server.trim()); else localStorage.removeItem("4wide-server");
+      	} catch (e) {}
+      	let ws;
+      	try {ws = new WebSocket(`${base}/ws?room=${encodeURIComponent(code)}&name=${encodeURIComponent(name)}`);}
+      	catch (e) {NET.err = "That server address does not look right."; NET.view = "connect"; netRender(); return;}
+      	NET.ws = ws;
+      	ws.onopen = () => {
+      		if (NET.ws !== ws) return;
+      		NET.status = "";
+      		clearInterval(NET.hb);
+      		NET.hb = setInterval(() => netSend({t: "ping"}), 20000);
+      		netRender();
+      	};
+      	ws.onmessage = ev => {
+      		if (NET.ws !== ws) return;
+      		let m;
+      		try {m = JSON.parse(ev.data);} catch (e) {return;}
+      		if (m && typeof m == "object") netMsg(m);
+      	};
+      	ws.onclose = () => {if (NET.ws === ws) netLost();};
+      	ws.onerror = () => {};
+      	netRender();
+      }
+      function netLost() { // the connection dropped
+      	const wasLive = !!NET.id;
+      	clearInterval(NET.hb);
+      	clearInterval(NET.cd);
+      	NET.ws = null; NET.id = null; NET.host = null; NET.players = []; NET.count = 0;
+      	if (NET.match && p && !p.dead && !over) p.dead = true; // you can't keep playing a match nobody can see
+      	NET.match = false;
+      	NET.view = "connect";
+      	NET.err = wasLive ? "Disconnected from the server." : "Could not connect. Check the server address.";
+      	if (wasLive && screen == "play") netToast("Disconnected from the server");
+      	else if (!NET.ui && screen != "play") netShow("connect");
+      	netRender();
+      }
+      function netClose(keepUi) { // leave the room
+      	const ws = NET.ws;
+      	NET.ws = null;
+      	clearInterval(NET.hb);
+      	clearInterval(NET.cd);
+      	if (ws) try {ws.close();} catch (e) {}
+      	NET.id = null; NET.host = null; NET.players = []; NET.match = false; NET.count = 0; NET.phase = "lobby";
+      	netRestoreSettings();
+      	if (!keepUi) {NET.view = "connect"; netHide();}
+      }
+      function netShow(view) {
+      	NET.ui = true;
+      	NET.view = view;
+      	netEl.hidden = false;
+      	netRender();
+      	if (view == "connect") {const el = document.getElementById(NET.name ? "ncode" : "nname"); if (el) el.focus();}
+      }
+      function netHide() {
+      	NET.ui = false;
+      	netEl.hidden = true;
+      }
+      function netOpen() { // menu: Online > Enter
+      	setup.mode = modes.findIndex(m => m.id == "online");
+      	if (NET.ws && NET.ws.readyState <= 1) {
+      		if (NET.host == NET.id) netSend({t: "cfg", s: netSettings()}); // pick up changes made in the menu
+      		netShow(NET.count ? "count" : "lobby");
+      	} else netShow("connect");
+      }
+      function netInvite() {
+      	const u = new URL(location.href);
+      	u.search = "";
+      	u.hash = "";
+      	u.searchParams.set("room", NET.code);
+      	if (NET.server.trim() && NET.server.trim() != NET_URL) u.searchParams.set("server", NET.server.trim());
+      	return u.toString();
+      }
+      function netBotCount() { // CPUs that will play, given the host's settings and the room size
+      	return Math.min(((NET.settings && NET.settings.cpus) || []).length, Math.max(0, 8 - NET.players.length));
+      }
+      function netRender() {
+      	if (!NET.ui) return;
+      	const me = NET.players.find(x => x.id == NET.id);
+      	const host = NET.host == NET.id;
+      	let h = "";
+      	if (NET.view == "connect") {
+      		h = `<h2>PLAY ONLINE</h2>
+      <label>Your name<input id="nname" maxlength="20" autocomplete="off" value="${netEsc(NET.name)}" placeholder="user50500"></label>
+      <label>Room code<input id="ncode" maxlength="8" autocomplete="off" placeholder="ask a friend or create your own!" value="${netEsc(NET.code)}"></label>
+      <div class="row"><button data-a="join">Join room</button><button data-a="create">Create room</button></div>
+      <details${netServer() ? "" : " open"}><summary>Server</summary><input id="nserver" autocomplete="off" spellcheck="false" placeholder="wss://server.4widemania.workers.dev" value="${netEsc(NET.server == NET_URL && !netServer() ? "" : NET.server)}"></details>
+      <div class="err">${netEsc(NET.err)}</div>
+      <div class="row"><button data-a="close" class="quiet">Back</button></div>`;
+      	} else if (NET.view == "count") {
+      		h = `<h2>GET READY</h2><div class="big">${NET.count}</div><div class="sub">${NET.players.length} players</div>`;
+      	} else {
+      		const s = NET.settings || {};
+      		const list = NET.players.map(x => `<li${x.id == NET.id ? " class=\"me\"" : ""}>${x.id == NET.host ? "&#9733; " : ""}${netEsc(x.name)}${x.id == NET.id ? " (you)" : ""}</li>`).join("");
+      		const nb = netBotCount();
+      		const info = `${s.mode == "lightning" ? "lightning" : "normal"} mode, ${nb} CPU${nb == 1 ? "" : "s"}, board ${s.w || 4} x ${s.h || 24}, target: ${s.target == "high" ? "highest stack" : "evenly spread"}${s.spin ? ", everything is a spin" : ""}`;
+      		h = `<h2>ROOM <span class="code">${netEsc(NET.code)}</span></h2>
+      <div class="row"><button data-a="copy">Copy invite link</button></div>
+      <ul class="pl">${list || "<li>connecting...</li>"}</ul>
+      <div class="sub">${host ? "Bag (click to change)" : "Bag"}</div>
+      <div class="bag">${names.map(n => `<button data-a="bag" data-n="${n}" class="${(s.pieces || names.join("")).includes(n) ? "on" : "off"}"${host ? "" : " disabled"}>${n}</button>`).join("")}</div>
+      <div class="sub">${netEsc(NET.status) || (NET.phase == "playing" && !NET.match ? "a round is in progress, you join the next one" : host ? (NET.players.length + nb < 2 ? "waiting for someone to join, or add CPUs in the menu (need 2 players or more)" : `ready when you are<br>${info}`) : `waiting for the host to start<br>${info}`)}</div>
+      <div class="err">${netEsc(NET.err)}</div>
+      <div class="row">${host ? `<button data-a="start"${NET.players.length + nb < 2 ? " disabled" : ""}>Start game</button>` : ""}<button data-a="leave" class="quiet">Leave room</button><button data-a="close" class="quiet">Hide</button></div>
+      ${host ? "<div class=\"sub small\">Game type, CPUs, board size, target and pieces come from your menu settings. Change them in the menu, then hide this window and reopen it.</div>" : ""}`;
+      	}
+      	netEl.innerHTML = `<div class="box">${h}</div>`;
+      }
+      function netAction(a, el) {
+      	if (a == "create" || a == "join") {
+      		const name = (document.getElementById("nname").value || "").trim().slice(0, 16) || "Player" + Math.floor(Math.random() * 90 + 10);
+      		const code = a == "create" ? netRandCode() : netCleanCode(document.getElementById("ncode").value);
+      		const srv = document.getElementById("nserver");
+      		if (srv && srv.value.trim()) NET.server = srv.value.trim();
+      		if (code.length < 3) {NET.name = name; NET.err = "Enter the room code, or press Create room."; netRender(); return;}
+      		netConnect(code, name);
+      	} else if (a == "start") {
+      		if (NET.host == NET.id && NET.players.length + netBotCount() >= 2) {NET.err = ""; netSend({t: "start", s: netSettings()});}
+      	} else if (a == "bag") { // host: switch a piece in or out of everyone's bag
+      		const i = names.indexOf(el && el.dataset && el.dataset.n);
+      		if (NET.host == NET.id && i >= 0) {bagt(i); netSend({t: "cfg", s: netSettings()});}
+      	} else if (a == "copy") {
+      		const link = netInvite();
+      		if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(link).then(() => netToast("Invite link copied"), () => prompt("Copy this invite link:", link));
+      		else prompt("Copy this invite link:", link);
+      	} else if (a == "leave") {
+      		netClose(true);
+      		NET.code = "";
+      		netShow("connect");
+      	} else if (a == "close") {
+      		netHide();
+      	}
+      }
+      netEl.addEventListener("click", ev => {
+      	const b = ev.target.closest && ev.target.closest("button[data-a]");
+      	if (b && !b.disabled) netAction(b.dataset.a, b);
+      });
+      netEl.addEventListener("input", ev => {
+      	if (ev.target.id == "nname") NET.name = ev.target.value;
+      	else if (ev.target.id == "ncode") {NET.code = netCleanCode(ev.target.value); ev.target.value = NET.code;}
+      	else if (ev.target.id == "nserver") NET.server = ev.target.value;
+      });
+      netEl.addEventListener("keydown", ev => {
+      	if (ev.key == "Enter" && ev.target.tagName == "INPUT") {
+      		ev.preventDefault();
+      		const srv = document.getElementById("nserver");
+      		if (srv) NET.server = srv.value;
+      		netAction(netCleanCode(document.getElementById("ncode").value) ? "join" : "create");
+      	}
+      });
+      function netMsg(m) {
+      	switch (m.t) {
+      		case "room": {
+      			const first = !NET.id;
+      			NET.id = m.you; NET.host = m.host; NET.players = Array.isArray(m.players) ? m.players : []; NET.phase = m.phase; NET.settings = m.settings || null;
+      			if (m.code) NET.code = m.code;
+      			NET.status = "";
+      			NET.err = "";
+      			if (NET.view != "count") NET.view = "lobby";
+      			if (NET.host == NET.id && (first || !NET.settings)) netSend({t: "cfg", s: netSettings()});
+      			netRender();
+      			break;
+      		}
+      		case "start": netBegin(m); break;
+      		case "st": netState(m); break;
+      		case "atk": netIncoming(m); break;
+      		case "dead": {
+      			const g = gs.find(o => o.remote && o.pid == m.id);
+      			if (g && NET.match && !g.dead) g.dead = true;
+      			break;
+      		}
+      		case "err": NET.err = m.msg || "Something went wrong."; netRender(); break;
+      	}
+      }
+      function netSettings() { // the host's menu settings, shared with everyone at the start of a round
+      	return {w: setup.w, h: setup.h, spin: !!setup.spinall, target: setup.target == "high" ? "high" : "even", pieces: names.filter(n => setup.pieces[n]).join(""), mode: setup.onlineMode == "lightning" ? "lightning" : "normal", cpus: setup.cpus.slice(0, setup.counts.online).map(c => ({level: c.level, pps: c.pps}))};
+      }
+      function netApplySettings(s) {
+      	if (!s) return;
+      	if (!NET.prev) NET.prev = {w: setup.w, h: setup.h, spinall: setup.spinall, target: setup.target, pieces: {...setup.pieces}};
+      	setup.w = Math.min(20, Math.max(4, Math.trunc(s.w) || 4));
+      	setup.h = Math.min(40, Math.max(8, Math.trunc(s.h) || 24));
+      	setup.spinall = !!s.spin;
+      	setup.target = s.target == "high" ? "high" : "even";
+      	const list = [...String(s.pieces || "")].filter(c => names.includes(c));
+      	if (list.length) for (const n of names) setup.pieces[n] = list.includes(n);
+      }
+      function netRestoreSettings() { // give the player their own menu settings back
+      	if (!NET.prev) return;
+      	setup.w = NET.prev.w; setup.h = NET.prev.h; setup.spinall = NET.prev.spinall; setup.target = NET.prev.target;
+      	Object.assign(setup.pieces, NET.prev.pieces);
+      	NET.prev = null;
+      }
+      function netBegin(m) { // the host started a round: count down, then everybody starts together
+      	if (!Array.isArray(m.players)) return;
+      	netApplySettings(m.settings);
+      	NET.seed = m.seed >>> 0;
+      	let left = Math.max(1, Math.round((m.in || 3000) / 1000));
+      	NET.count = left;
+      	netShow("count");
+      	clearInterval(NET.cd);
+      	NET.cd = setInterval(() => {
+      		left -= 1;
+      		if (left <= 0) {clearInterval(NET.cd); NET.cd = 0; NET.count = 0; netGo(m);}
+      		else {NET.count = left; netRender();}
+      	}, 1000);
+      }
+      function netGo(m) {
+      	const ids = new Set(NET.players.map(x => x.id));
+      	const list = m.players.filter(x => ids.has(x.id));
+      	const me = list.find(x => x.id == NET.id);
+      	const bots = (Array.isArray(m.bots) && ids.has(m.host) ? m.bots : []).slice(0, 8); // CPUs live in the host's browser, so they leave with it
+      	if (!me || list.length + bots.length < 2) {NET.view = "lobby"; NET.err = "Not enough players are left to start."; netShow("lobby"); return;}
+      	netHide();
+      	NET.view = "lobby";
+      	setup.mode = modes.findIndex(x => x.id == "online");
+      	bw = setup.w;
+      	bh = setup.h;
+      	full = (1 << bw) - 1;
+      	spawnx = Math.floor(bw / 2) - 2;
+      	tour = null;
+      	expl = null;
+      	screen = "play";
+      	NET.match = true;
+      	NET.quitAt = 0;
+      	NET.light = !!(m.settings && m.settings.mode == "lightning");
+      	const mine = m.host == NET.id; // the host plays the CPUs
+      	const cpuDef = b => mine ? {name: String(b.name).slice(0, 16), pid: String(b.id), bot: true, cfg: {level: Math.min(9, Math.max(0, b.level | 0)), pps: Math.min(20, Math.max(0.1, +b.pps || 1))}} : {name: String(b.name).slice(0, 16), pid: String(b.id), remote: true};
+      	setgames([{name: me.name, pid: me.id}, ...list.filter(x => x.id != NET.id).map(x => ({name: x.name, pid: x.id, remote: true})), ...bots.map(cpuDef)]);
+      }
+      function netEncCell(c) {return !c ? "." : c.name == "garbage" ? "g" : (NETC[c.name] || "O") + (c.sx / 20) + (c.sy / 20) + c.rot;}
+      function netDecBoard(s) {
+      	const rs = String(s).split(",");
+      	if (rs.length != bh) return null;
+      	const out = [];
+      	for (const r of rs) {
+      		const row = [];
+      		let i = 0;
+      		while (i < r.length) {
+      			const ch = r[i];
+      			if (ch == ".") {row.push(null); i += 1;}
+      			else if (ch == "g") {row.push(trash); i += 1;}
+      			else {
+      				const nm = NETN[ch], sx = +r[i + 1], sy = +r[i + 2], rot = +r[i + 3];
+      				if (!nm || !isFinite(sx) || !isFinite(sy) || !isFinite(rot)) return null;
+      				row.push({name: nm, sx: sx * 20, sy: sy * 20, q: 0, rot: rot});
+      				i += 4;
+      			}
+      		}
+      		if (row.length != bw) return null;
+      		out.push(row);
+      	}
+      	return out;
+      }
+      function netSnap(force, g = p) { // everything the other players need to draw this board
+      	const now = performance.now();
+      	const b = g.board.map(r => r.map(netEncCell).join("")).join(",");
+      	const m = {t: "st"};
+      	if (force || b !== g.netBoard || now - (g.netFull || 0) > 1500) {m.b = b; g.netBoard = b; g.netFull = now;}
+      	const c = g.curr;
+      	if (c && c.name && c.matrix && c.source) m.c = {n: c.name, x: c.x, y: c.y, r: c.rot, m: c.matrix.map(r => r.join("")).join(","), s: c.source.map(r => r.map(k => "" + (k.sx / 20) + (k.sy / 20)).join("")).join(",")};
+      	m.h = g.held && g.held.name || "";
+      	m.q = g.bag.slice(0, 6).join("");
+      	m.pn = g.pending.map(k => [k.n, k.hole]);
+      	m.cb = g.combo; m.sg = g.surge; m.sn = g.sent; m.b2 = g.b2b; m.gt = g.got; m.bi = g.b2bIn; m.pl = g.placed;
+      	m.bt = g.bolt ? [Math.round(now - g.bolt.at), g.bolt.need, Math.max(0, g.sent - g.bolt.base)] : 0;
+      	m.ai = !g.dead && setup.target != "high" && gs.filter(o => !o.dead).length > 2 ? ((targetsOf(g)[0] || {}).pid || "") : "";
+      	if (g.dead) m.d = 1;
+      	return m;
+      }
+      function netStep(now) { // called every frame while a round runs
+      	if (!NET.match || !NET.ws || NET.ws.readyState != 1 || !p || p.ai) return;
+      	netFeed(now);
+      	for (const g of gs) if (!g.remote && (g === p || g.bot)) netPush(g, now); // my board, plus the CPUs when I am the host
+      }
+      function netPush(g, now) { // send one of my boards to the others
+      	const bid = g === p ? undefined : g.pid;
+      	if (g.dead) {
+      		if (!g.netSentDead) {
+      			g.netSentDead = true;
+      			const s = netSnap(true, g);
+      			if (bid) s.bid = bid;
+      			netSend(s);
+      			netSend(bid ? {t: "dead", bid: bid} : {t: "dead"});
+      		}
+      		return;
+      	}
+      	if (g.placed !== g.netPlaced || now - (g.netSend || 0) >= 100) {
+      		g.netPlaced = g.placed;
+      		g.netSend = now;
+      		const s = netSnap(false, g);
+      		if (bid) s.bid = bid;
+      		netSend(s);
+      	}
+      }
+      function netFeed(now) { // lightning mode: every board gets the singleplayer lightning feed, on top of normal garbage
+      	if (!NET.light) return;
+      	for (const g of gs) {
+      		if (g.dead) continue;
+      		const t = now - g.startT;
+      		g.feedTick = g.feedTick || 0;
+      		while (g.feedTick < Math.floor(t / 1000)) { // every second: floor(sqrt(seconds played)) B2B lines
+      			g.feedTick += 1;
+      			if (g.bolt) continue; // nothing comes in during a strike, and it isn't saved up for later
+      			const n = Math.floor(Math.sqrt(g.feedTick));
+      			const from = {size: g.size, left: canvas.width * 0.82 - bw * g.size / 2, top: canvas.height * 0.3 - bh * g.size / 2}; // no sender: the stars come in from the right
+      			// my own boards (and the CPUs I run) really receive the lines; for everybody else's board this is only a picture of the stars
+      			b2bFlights.push({from: from, to: g, n: n, hole: g.remote ? 0 : Math.floor(Math.random() * bw), born: now, duration: 640, scale: 0.5, feed: true, visual: !!g.remote});
+      		}
+      	}
+      }
+      function netState(m) { // another player's board changed
+      	if (!NET.match) return;
+      	const g = gs.find(o => o.remote && o.pid == m.id);
+      	if (!g) return;
+      	const now = performance.now();
+      	const fresh = typeof m.pl == "number" && m.pl !== g.placed; // next piece: it pops in and the queue slides
+      	if (fresh) {
+      		g.placed = m.pl; g.qAt = g.spawnAt = now;
+      		if (g.lastPlaceAt) {const inst = 1000 / Math.max(60, now - g.lastPlaceAt); g.ppsNow = g.ppsNow ? g.ppsNow * 0.7 + inst * 0.3 : inst;} // the CPUs read this off their opponents
+      		g.lastPlaceAt = now;
+      	}
+      	if (typeof m.b == "string") {const b = netDecBoard(m.b); if (b) g.board = b;}
+      	const k = m.c;
+      	if (k && pieces[k.n]) {
+      		const matrix = String(k.m).split(",").map(r => [...r].map(Number));
+      		const source = String(k.s).split(",").map(r => {const o = []; for (let i = 0; i + 1 < r.length; i += 2) o.push({sx: +r[i] * 20, sy: +r[i + 1] * 20, q: 0}); return o;});
+      		const okShape = matrix.length > 0 && matrix.length == source.length && matrix.every((r, i) => r.length > 0 && r.length == source[i].length && r.every(v => v === 0 || v === 1)) && source.every(r => r.every(c => isFinite(c.sx) && isFinite(c.sy)));
+      		if (okShape && isFinite(k.x) && isFinite(k.y)) {
+      			const cur = fresh || !g.curr || !g.curr.matrix ? (g.curr = {}) : g.curr;
+      			cur.name = k.n; cur.matrix = matrix; cur.source = source; cur.x = k.x; cur.y = k.y; cur.rot = (+k.r || 0) % 4;
+      		}
+      	}
+      	if (typeof m.h == "string") g.held = m.h && pieces[m.h] ? {name: m.h} : {};
+      	if (typeof m.q == "string") {const q = [...m.q].filter(c => pieces[c]); if (q.length >= 5) g.bag = q;}
+      	if (Array.isArray(m.pn)) {
+      		const before = pendTotal(g);
+      		g.pending = m.pn.map(a => ({n: Math.max(0, +a[0] || 0), hole: Math.max(0, Math.min(bw - 1, +a[1] || 0))})).filter(c => c.n > 0);
+      		const after = pendTotal(g);
+      		if (after > before) {g.inAt = now; hit(g, after - before);}
+      	}
+      	const num = (v, d) => typeof v == "number" && isFinite(v) ? v : d;
+      	g.combo = num(m.cb, g.combo); g.surge = num(m.sg, g.surge); g.b2b = num(m.b2, g.b2b); g.got = num(m.gt, g.got); g.b2bIn = num(m.bi, g.b2bIn);
+      	const sent = num(m.sn, g.sent);
+      	if (sent > g.sent) g.pop = {n: sent - g.sent, perfect: false, born: now, ox: -100 + Math.random() * 60, oy: 0.3 + Math.random() * 0.45, rot: (Math.random() - 0.5) * 0.4, hue: Math.floor(Math.random() * 360), acc: 0, noConfetti: true};
+      	g.sent = sent;
+      	g.netAim = typeof m.ai == "string" ? m.ai : "";
+      	if (Array.isArray(m.bt)) { // their lightning, shown but never run here
+      		if (!g.bolt) {g.bolt = {g: g, at: now, base: 0, need: 1, src: null, gain: null}; g.boltHud = {text: "", at: 0, glide: 0};}
+      		g.bolt.at = now - num(+m.bt[0], 0); g.bolt.need = Math.max(1, num(+m.bt[1], 1)); g.bolt.base = g.sent - num(+m.bt[2], 0);
+      	} else g.bolt = null;
+      	if (m.d && !g.dead) g.dead = true;
+      }
+      function netAttack(g, o, n, b2b, hole, lightning) { // an attack from my board (or one of my CPUs) goes to a player on another computer
+      	netSend({t: "atk", to: o.pid, n: n, b: b2b, h: hole, lt: lightning ? 1 : 0, fb: g === p ? undefined : g.pid});
+      }
+      function netIncoming(m) { // someone sent garbage to me, or to one of my CPUs
+      	if (!NET.match || !p || over) return;
+      	const t = m.to && m.to != NET.id ? gs.find(o => o.bot && o.pid == m.to) : p;
+      	if (!t || t.dead) return;
+      	const from = gs.find(o => o.pid == m.from) || null;
+      	const n = Math.max(0, m.n | 0), b = Math.max(0, m.b | 0), hole = Math.max(0, Math.min(bw - 1, m.h | 0));
+      	if (n + b <= 0) return;
+      	t.got += n + b;
+      	recv(t, n, hole, b, from);
+      	if (m.lt && from) lightningFlights.push({from: from, to: t, n: n + b, hole: hole, born: performance.now(), duration: 640});
+      }
+      function netRematch() { // R after a round
+      	if (!over) {netToast("A rematch can start once this round is over"); return;}
+      	if (NET.host != NET.id) {netToast("Only the host can start a rematch"); return;}
+      	netSend({t: "start", s: netSettings()});
+      }
+      function netQuit() { // M or Escape during an online round
+      	const now = performance.now();
+      	if (!over && p && !p.dead) {
+      		if (now - NET.quitAt > 2500) {NET.quitAt = now; netToast("Press M again to forfeit and go to the lobby"); return;}
+      		netSend({t: "dead"});
+      	}
+      	if (!over) for (const g of gs) if (g.bot && !g.dead) netSend({t: "dead", bid: g.pid}); // the CPUs only exist in this browser
+      	NET.match = false;
+      	expl = null;
+      	screen = "menu";
+      	netShow("lobby");
+      }
+      function netOver(win) { // end of round message
+      	const tail = NET.host == NET.id ? "press R for a rematch or M for the lobby" : "waiting for the host to start a rematch. press M to go to the lobby";
+      	if (!win) return ["DRAW", tail];
+      	return [win === p ? "YOU WIN" : `${win.name} WINS`, (win === p ? "" : `you placed #${p.place}   `) + tail];
+      }
+      try { // an invite link (?room=CODE) opens the dialog already filled in
+      	const q = new URLSearchParams(location.search);
+      	const code = netCleanCode(q.get("room"));
+      	if (code) {NET.code = code; setup.mode = modes.findIndex(m => m.id == "online"); netShow("connect");}
+      } catch (e) {}
+
       const font = new FontFace("Kanchenjunga", "url(https://fonts.gstatic.com/s/kanchenjunga/v2/RWmPoKKd5fUmrILiWsjCI6TSroEH.woff2)");
       document.fonts.add(font);
       let loop = requestAnimationFrame(render);
       window.onkeydown = (event) => {
+	if (NET.ui) { // the online window is open: let it take the keyboard
+		if (event.key == "Escape" && NET.view != "count") netHide();
+		if (!event.target || !/^(INPUT|TEXTAREA|SELECT|BUTTON|SUMMARY)$/.test(event.target.tagName)) event.preventDefault();
+		return;
+	}
 	event.preventDefault();
 	if (event.repeat) return;
 	pres[event.key] = true;
@@ -3720,6 +4281,7 @@ let frameId = 0;
 			const d = key == "ArrowLeft" ? -1 : 1;
 			if (row.type == "mode") setup.mode = (setup.mode + d + modes.length) % modes.length;
 			else if (row.type == "solo") {setup.solo = SOLO_MODES[(SOLO_MODES.indexOf(setup.solo) + d + SOLO_MODES.length) % SOLO_MODES.length];}
+			else if (row.type == "onmode") setup.onlineMode = setup.onlineMode == "lightning" ? "normal" : "lightning";
 			else if (row.type == "cheese") setup.cheese = Math.max(1, Math.min(setup.h - 3, cheeseRows() + d * (event.shiftKey ? 5 : 1)));
 			else if (row.type == "count") setup.counts[m.id] = Math.min(m.max, Math.max(m.min, setup.counts[m.id] + d * (event.shiftKey ? 5 : 1)));
 			else if (row.type == "target") setup.target = setup.target == "even" ? "high" : "even";
@@ -3756,9 +4318,11 @@ let frameId = 0;
 	if (screen == "appearance") {appkey(event); return;}
 	if (screen == "controls") {ctlkey(event); return;}
 	if (event.key == "r" || event.key == "R") {
+		if (NET.match) {netRematch(); return;}
 		start();
 		return;
 	} else if (event.key == "m" || event.key == "M" || event.key == "Escape") {
+		if (NET.match) {netQuit(); return;}
 		expl = null;
 		screen = "menu";
 		return;
@@ -3767,6 +4331,8 @@ let frameId = 0;
 		return;
 	} else if (expl) {
 		return; // paused: ignore everything else
+	} else if (NET.match && (actionof(event.key) == "cpu" || /^[0-9]$/.test(event.key) || step)) {
+		return; // CPU tuning keys do nothing online
 	} else if (actionof(event.key) == "cpu") {
 		const list = gs.filter(g => g.ai && !g.dead);
 		if (list.length > 1) tuned = list[(list.indexOf(tuned) + 1) % list.length];
