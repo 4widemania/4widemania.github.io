@@ -129,6 +129,13 @@
         pointer-events: none;
       }
 
+
+      #net .net-cpu-list {margin-top:10px}
+      #net .net-cpu-row {display:flex;align-items:center;justify-content:space-between;gap:8px}
+      #net .net-cpu-controls {display:flex;align-items:center;gap:7px}
+      #net .net-cpu-controls b {min-width:78px;text-align:center}
+      #net .net-cpu-controls small {min-width:58px;text-align:right;opacity:.8}
+      #net .net-cpu-controls button {padding:4px 10px}
       #net .net-settings {display:grid;grid-template-columns:1fr 1fr;gap:7px 12px;margin:8px 0 12px;text-align:left}
       #net .net-setting {display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0;font-size:14px}
       #net .net-setting > span {opacity:.85}
@@ -3969,7 +3976,17 @@ let frameId = 0;
       <div class="row"><button data-a="close" class="quiet">Back</button></div>`;
       	} else if (NET.view == "count") {
       		h = `<h2>GET READY</h2><div class="big">${NET.count}</div><div class="sub">${NET.players.length} players</div>`;
-      	} else {
+      	} else if (NET.view == "cpus") {
+			const n = netBotCount();
+			const rows = Array.from({length: n}, (_, i) => {
+				const cfg = setup.cpus[i];
+				return `<li class="net-cpu-row"><span>CPU ${i + 1}</span><div class="net-cpu-controls"><button data-a="cpu-tune" data-i="${i}" data-d="-1" title="Lower skill (Shift: slower)">−</button><b>${levels[cfg.level].name}</b><button data-a="cpu-tune" data-i="${i}" data-d="1" title="Raise skill (Shift: faster)">+</button><small>${cfg.pps.toFixed(1)} PPS</small></div></li>`;
+			}).join("");
+			h = `<h2>CUSTOMIZE CPUs</h2>
+			<div class="sub">Click − / + to change skill. Shift-click to change speed.</div>
+			<ul class="pl net-cpu-list">${rows || "<li>No CPUs selected.</li>"}</ul>
+			<div class="row"><button data-a="cpu-back">Back to lobby</button></div>`;
+} else {
       		const s = host ? netSettings() : (NET.settings || {});
       		const list = NET.players.map(x => `<li${x.id == NET.id ? " class=\"me\"" : ""}>${x.id == NET.host ? "&#9733; " : ""}${netEsc(x.name)}${x.id == NET.id ? " (you)" : ""}</li>`).join("");
       		const nb = netBotCount();
@@ -3986,7 +4003,8 @@ let frameId = 0;
       ${setting("Board height", s.h, "height")}
       <div class="net-setting"><span>Target</span><button data-a="target">${s.target == "high" ? "Highest stack" : "Evenly spread"}</button></div>
       <div class="net-setting"><span>All spins</span><button data-a="spin">${s.spin ? "On" : "Off"}</button></div>
-      </div>` : ""}
+      </div>
+      <div class="row"><button data-a="cpu-customize">Customize CPUs &gt;</button></div>` : ""}
       <div class="sub">${host ? "Bag (click to change)" : "Bag"}</div>
       <div class="bag">${names.map(n => `<button data-a="bag" data-n="${n}" class="${(s.pieces || names.join(" ")).includes(n) ? "on" : "off"}"${host ? "" : " disabled"}>${n}</button>`).join("")}</div>
       <div class="sub">${netEsc(NET.status) || (NET.phase == "playing" && !NET.match ? "a round is in progress, you join the next one" : host ? (NET.players.length + nb < 2 ? "waiting for someone to join (need 2 players or more)" : `ready when you are<br>${info}`) : `waiting for the host to start<br>${info}`)}</div>
@@ -3995,7 +4013,7 @@ let frameId = 0;
       	}
       	netEl.innerHTML = `<div class="box">${h}</div>`;
       }
-      function netAction(a, el) {
+      function netAction(a, el, ev) {
       	if (a == "create" || a == "join") {
       		const name = (document.getElementById("nname").value || "").trim().slice(0, 16) || "Player" + Math.floor(Math.random() * 90 + 10);
       		const code = a == "create" ? netRandCode() : netCleanCode(document.getElementById("ncode").value);
@@ -4007,6 +4025,19 @@ let frameId = 0;
       		if (NET.host == NET.id && NET.players.length + netBotCount() >= 2) {NET.err = ""; netSend({t: "start", s: netSettings()});}
       	} else if (["game", "cpus", "width", "height", "target", "spin"].includes(a)) {
       		netChangeSetting(a, el);
+      	} else if (a == "cpu-customize") {
+      	NET.view = "cpus"; netRender();
+      	} else if (a == "cpu-back") {
+      	NET.view = "lobby"; netRender();
+      	} else if (a == "cpu-tune") {
+      	if (NET.host != NET.id) return;
+      	const cfg = setup.cpus[Math.max(0, Math.min(7, +el.dataset.i))];
+      	const d = +el.dataset.d;
+      	if (cfg) {
+      		if (ev && ev.shiftKey) bump(cfg, d);
+      		else setlevel(cfg, cfg.level + d);
+      		netSend({t: "cfg", s: netSettings()}); netRender();
+      	}
       	} else if (a == "bag") { // host: switch a piece in or out of everyone's bag
       		const i = names.indexOf(el && el.dataset && el.dataset.n);
       		if (NET.host == NET.id && i >= 0) {bagt(i); netSend({t: "cfg", s: netSettings()}); netRender();}
@@ -4024,7 +4055,7 @@ let frameId = 0;
       }
       netEl.addEventListener("click", ev => {
       	const b = ev.target.closest && ev.target.closest("button[data-a]");
-      	if (b && !b.disabled) netAction(b.dataset.a, b);
+      	if (b && !b.disabled) netAction(b.dataset.a, b, ev);
       });
       netEl.addEventListener("input", ev => {
       	if (ev.target.id == "nname") NET.name = ev.target.value;
@@ -4047,7 +4078,7 @@ let frameId = 0;
       			if (m.code) NET.code = m.code;
       			NET.status = "";
       			NET.err = "";
-      			if (NET.view != "count") NET.view = "lobby";
+      			if (NET.view != "count" && NET.view != "cpus") NET.view = "lobby";
       			if (NET.host == NET.id && (first || !NET.settings)) netSend({t: "cfg", s: netSettings()});
       			netRender();
       			break;
