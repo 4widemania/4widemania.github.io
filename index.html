@@ -3802,12 +3802,12 @@ let frameId = 0;
       		else if (row.type == "back") screen = "settings";
       	}
       }
-      // ================= ONLINE MULTIPLAYER (Cloudflare Worker + Durable Object) =================
+      // ================= ONLINE MULTIPLAYER =================
       // Every player simulates their own board. Boards of the other players are mirrored from the snapshots the
       // server relays, and garbage attacks travel as small messages. All players share one seed, so everyone gets
       // the same piece order.
       const NET_URL = "wss://server.4widemania.workers.dev";
-      const NET = {ws: null, id: null, host: null, code: "", name: "", server: "", players: [], phase: "lobby", settings: null, match: false, seed: 0, prev: null, ui: false, view: "connect", count: 0, cd: 0, hb: 0, lastSend: 0, lastFull: 0, lastPlaced: -1, lastBoard: "", light: false, quitAt: 0, err: "", status: "", toastT: 0};
+      const NET = {ws: null, id: null, host: null, code: "", name: "", server: "server.4widemania.workers.dev", players: [], phase: "lobby", settings: null, match: false, seed: 0, prev: null, ui: false, view: "connect", count: 0, cd: 0, hb: 0, lastSend: 0, lastFull: 0, lastPlaced: -1, lastBoard: "", light: false, quitAt: 0, err: "", status: "", toastT: 0};
       try {NET.name = localStorage.getItem("4wide-name") || ""; NET.server = localStorage.getItem("4wide-server") || "";} catch (e) {}
       try {const q = new URLSearchParams(location.search); if (q.get("server")) NET.server = q.get("server");} catch (e) {}
       if (!NET.server) NET.server = NET_URL;
@@ -3839,11 +3839,11 @@ let frameId = 0;
       	for (let i = 0; i < 5; i++) s += a[Math.floor(Math.random() * a.length)];
       	return s;
       }
-      function netServer() { // the websocket address to use, or "" while it is still the placeholder
+      function netServer() { // the websocket address to use
       	let s = String(NET.server || "").trim().replace(/\/+$/, "");
       	s = s.replace(/^http/i, "ws");
       	if (s && !/^wss?:\/\//i.test(s)) s = "wss://" + s;
-      	return /4widemania/i.test(s) ? "" : s;
+      	return s;
       }
       function netSend(m) {
       	if (NET.ws && NET.ws.readyState == 1) NET.ws.send(JSON.stringify(m));
