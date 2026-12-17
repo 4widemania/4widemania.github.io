@@ -153,9 +153,78 @@
     <div id="net" hidden></div>
     <div id="toast"></div>
     <script>
+      const SPLASH_TEXT = "NEW Singleplayer mode!"; // yellow subtitle under the title; customize this!
       const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
       const ctx2 = new (window.AudioContext || window.webkitAudioContext)();
       const sounds = {};
+      const nativeRandom = Math.random;
+      let replayRecording = null, replayPlayback = null;
+      Math.random = () => {
+        if (replayRecording && !replayPlayback) {const v = nativeRandom(); replayRecording.random.push(v); return v;}
+        if (replayPlayback) return replayPlayback.random[replayPlayback.randomAt++] ?? nativeRandom();
+        return nativeRandom();
+      };
+      function replayEvent(type, key) {
+        if (replayRecording && !replayPlayback && screen == "play" && !over)
+          replayRecording.events.push({t: performance.now() - replayRecording.at, type, key});
+      }
+      function replayStep(now) {
+        if (!replayPlayback || replayPlayback.done) return;
+        while (replayPlayback.eventAt < replayPlayback.events.length && replayPlayback.events[replayPlayback.eventAt].t <= now - replayPlayback.at) {
+          const e = replayPlayback.events[replayPlayback.eventAt++];
+          const fake = {key: e.key, repeat: false, shiftKey: false, target: {tagName: "BODY"}, preventDefault(){}};
+          if (e.type == "down") window.onkeydown(fake); else window.onkeyup(fake);
+        }
+      }
+      function saveReplay() {
+        if (!replayRecording || replayPlayback) return;
+        try {localStorage.setItem("4wide-last-replay", JSON.stringify(replayRecording));} catch (e) {}
+        replayRecording = null;
+      }
+      function readReplayFile(file) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          try {
+            const wrapped = JSON.parse(reader.result);
+            const data = wrapped.format == "4WMR" ? wrapped.replay : wrapped;
+            if (!data || !data.setup || !Array.isArray(data.events) || !Array.isArray(data.random)) throw new Error("Invalid replay");
+            localStorage.setItem("4wide-last-replay", JSON.stringify(data));
+            replayMenuSel = 0;
+            netToast("Replay imported!");
+          } catch (e) {netToast("That .4wmr file is invalid.");}
+        };
+        reader.readAsText(file);
+      }
+      function importReplay() {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = ".4wmr,application/json";
+        input.onchange = () => {if (input.files && input.files[0]) readReplayFile(input.files[0]);};
+        input.click();
+      }
+      function exportReplay() {
+        let data;
+        try {data = JSON.parse(localStorage.getItem("4wide-last-replay"));} catch (e) {}
+        if (!data) return;
+        const blob = new Blob([JSON.stringify({format:"4WMR", version:1, replay:data})], {type:"application/json"});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url; a.download = "replay.4wmr"; a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+      function playReplay(dataOverride=null) {
+        let data = dataOverride;
+        if (!data) {try {data = JSON.parse(localStorage.getItem("4wide-last-replay"));} catch (e) {}}
+        if (!data || !data.setup || !Array.isArray(data.events) || !Array.isArray(data.random)) return;
+        const live = {winstreakWins: setup.winstreakWins, winstreakPps: setup.winstreakPps, winstreakLevel: setup.winstreakLevel};
+        Object.assign(setup, data.setup);
+        setup.cpus = data.setup.cpus.map(c => ({...c}));
+        replayPlayback = {...data, randomAt: 0, eventAt: 0, at: performance.now(), done: false};
+        start();
+        Object.assign(setup, live); // your own streak is untouched
+        replayPlayback.at = performance.now();
+      }
+      let replayMenuSel = 0;
       let b2bFlights = [];
 let lightningFlights = [];
       async function load(name, file) { // load sound
@@ -236,6 +305,11 @@ let lightningFlights = [];
 		if (!sounds[key] && sounds.Ab2b) sounds[key] = semi == 0 ? sounds.Ab2b : wsola(sounds.Ab2b, 2 ** (semi / 12));
 		return key;
 	}
+	function killPrep(name, semi) { // WSOLA pitch-shifted kill sound, preserving its original duration
+		const key = name + "Pitch" + semi;
+		if (!sounds[key] && sounds[name]) sounds[key] = semi == 0 ? sounds[name] : wsola(sounds[name], 2 ** (semi / 12));
+		return key;
+	}
 	function b2bSound(n, vol) { // rise by one semitone per B2B, preserving the original sound length
 		const semi = Math.min(24, Math.max(0, n - 1)); // cap at +2 octaves
 		const key = b2bPrep(semi);
@@ -296,6 +370,9 @@ let lightningFlights = [];
 			load("Acombo", "4_combo.wav"),
 			load("Aclear", "4_clear.mp3"),
 			load("Awin", "4_win.mp3"),
+			load("Akill", "4_kill.mp3"),
+			load("Akill2", "4_kill_2.mp3"),
+			load("Akill3", "4_kill_3.mp3"),
 			load("Alose", "4_lose.mp3"),
 			load("Adie", "4_die.mp3"),
 			load("Amusic", "4_music.mp3"),
@@ -358,6 +435,7 @@ let lightningFlights = [];
 		}
 function setgames(defs, soloType) { // create the boards for a round
 	stopBolts();
+	if (!replayPlayback && !NET.match) replayRecording = {version: 1, at: performance.now(), events: [], random: [], setup: JSON.parse(JSON.stringify(setup))};
 	const nc = defs.filter(d => d.cfg).length;
 	gs = defs.map(d => {
 		const g = aic(!!d.cfg || !!d.remote);
@@ -387,12 +465,14 @@ function setgames(defs, soloType) { // create the boards for a round
 	unrated = false;
 	unrated = bw == 4 && (setup.comboAssist || setup.trainer);
 	if (NET.match) unrated = true; // online rounds never change your CPU rating
+	if (soloType == "winstreak") unrated = true; // winstreak never changes your rating
 	potCache = new Map();
 	const t0 = performance.now();
 	for (const g of gs) {g.startT = t0; g.rate = g.ai ? cpuRating(g.cfg) : 0;}
 	over = 0;
 	inp = newinp();
 	run = newRun(soloType, p);
+	if (run && run.type == "winstreak") run.wins = setup.winstreakWins || 0;
 	for (const g of gs) spawn(g);
 	startMusic();
 }
@@ -409,7 +489,12 @@ function start() { // start game
 	const c = setup.cpus;
 	const n = setup.counts[m.id];
 	const bot = i => ({name: "CPU " + (i + 1), cfg: c[i]});
-	if (m.id == "solo") setgames([{name: "You"}], setup.solo);
+	if (m.id == "solo") {
+		if (setup.solo == "winstreak") {
+			const cfg = {level: setup.winstreakLevel || 0, pps: setup.winstreakPps || 0.1};
+			setgames([{name: "You"}, {name: "CPU", cfg}], setup.solo);
+		} else setgames([{name: "You"}], setup.solo);
+	}
 	else if (m.id == "duel") setgames([{name: "You"}, {name: "CPU", cfg: c[1]}]);
 	else if (m.id == "cvc") setgames([{name: "Left CPU", cfg: c[0]}, {name: "Right CPU", cfg: c[1]}]);
 	else if (m.id == "arena") setgames([{name: "You"}, ...Array.from({length: n}, (_, i) => bot(i))]);
@@ -473,13 +558,13 @@ function tourSkip() { // decide the current match by cpu strength (never one you
 	(simWinner(a, b) == a ? b : a).dead = true;
 }
 // ---- singleplayer modes ----
-const SOLO_MODES = ["normal", "sprint", "cheese", "attack", "lightning"];
+const SOLO_MODES = ["normal", "sprint", "cheese", "attack", "lightning", "winstreak"];
 const ATTACK_TIME = 120000; // ms to send as many lines as you can
 let run = null; // the singleplayer challenge being played (null in normal and against cpus)
 function cheeseRows() {return Math.max(1, Math.min(setup.cheese, setup.h - 3));}
 function newRun(type, g) { // set up the challenge on a fresh board
 	if (!type || type == "normal") return null;
-	const r = {type: type, goal: 0, tick: 0, done: false};
+	const r = {type: type, goal: 0, tick: 0, done: false, wins: 0};
 	if (type == "sprint") r.goal = Math.round(400 / bw);
 	if (type == "cheese") {
 		r.goal = cheeseRows();
@@ -536,6 +621,7 @@ function runMsg(sub) { // end of round message for a challenge
 	if (run.type == "sprint") return dead ? ["GAME OVER", `${p.lines} of ${run.goal} lines   ${sub}`] : ["SPRINT COMPLETE", `time ${clock(runTime())}   ${sub}`];
 	if (run.type == "cheese") return dead ? ["GAME OVER", `${rowsLeft()} of ${run.goal} rows left   ${sub}`] : ["CHEESE CLEARED", `time ${clock(runTime())}   ${sub}`];
 	if (run.type == "attack") return [dead ? "GAME OVER" : "TIME!", `${p.sent} lines sent   ${sub}`];
+	if (run.type == "winstreak") return [run.wins ? `WINSTREAK ${run.wins}` : "WINSTREAK OVER", run.wins ? "next match starting soon  (R: now)" : "press M for the menu"];
 	return ["GAME OVER", `you survived ${clock(runTime())}   ${sub}`];
 }
 // ---- lightning strikes ----
@@ -661,8 +747,8 @@ function drawBolt(g, now) { // lightning countdown, or progress toward the next 
 	if (appear.hold != "left") x += 4 * qs + 8 * u; // step past the queue and hold column
 	const bottom = g.top + brh;
 	const cx = x + 28 * u;
-	if (run && run.type != "lightning") {drawRunStat(cx, bottom - 20 * u, u); return;}
-	if (run) drawRunStat(cx, bottom - 175 * u, u);
+	if (run && run.type != "lightning" && run.type != "winstreak") {drawRunStat(cx, bottom - 20 * u, u); return;}
+	if (run && (run.type == "lightning" || g === p)) drawRunStat(cx, bottom - 175 * u, u);
 	if (!b) {
 		if (g.dead) return;
 		const progress = Math.max(0, g.b2bIn || 0);
@@ -773,8 +859,89 @@ function targetNote() { // "3 players targeting you", only while more than 2 pla
 	const n = alive.filter(o => o !== f && targetsOf(o).includes(f)).length;
 	return `${n} ${n == 1 ? "player" : "players"} targeting ${f === p && !p.ai ? "you" : f.name}`;
 }
+// ---- winstreak fire ----
+const STREAK_MIN = [1, 4, 8, 13, 19, 26]; // wins needed for tiers 1-6
+const STREAK_BOOST = [0, 0, 0.1, 0.2, 0.4, 0.7, 1]; // extra garbage sent, by tier
+function streakTier() {
+	if (!run || run.type != "winstreak") return 0;
+	return STREAK_MIN.filter(m => run.wins >= m).length;
+}
+const flameArt = {};
+function flameSprite(rgb) { // soft glow, drawn once per color
+	if (!flameArt[rgb]) {
+		const c = flameArt[rgb] = document.createElement("canvas");
+		c.width = c.height = 64;
+		const x = c.getContext("2d");
+		const gr = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+		gr.addColorStop(0, `rgba(${rgb},1)`);
+		gr.addColorStop(0.4, `rgba(${rgb},0.55)`);
+		gr.addColorStop(1, `rgba(${rgb},0)`);
+		x.fillStyle = gr;
+		x.fillRect(0, 0, 64, 64);
+	}
+	return flameArt[rgb];
+}
+function drawFire(x, y, w, h, size, tier, now) { // flames licking up around a box; draw before its background
+	const colors = tier < 4 ? ["255,70,0", "255,140,0", "255,200,40"]
+		: tier == 4 ? ["0,60,255", "0,140,255", "70,200,255"]
+		: tier == 5 ? ["0,90,255", "255,210,0", "0,170,255", "255,240,60"]
+		: ["0,90,255", "255,210,0", "255,255,255"];
+	const t = A.on ? now / 1000 : 0;
+	const subtle = tier == 1;
+	const reach = size * (subtle ? 0.9 : 1.8);
+	const count = Math.round((2 * h + w) / size * (subtle ? 1.3 : 2.6));
+	ctx.save();
+	ctx.globalCompositeOperation = "lighter";
+	const base = ctx.globalAlpha * (subtle ? 0.35 : 0.7);
+	for (let i = 0; i < count; i++) {
+		const seed = (i * 0.618034) % 1;
+		const life = (t * (0.8 + (i % 5) * 0.12) + seed * 7) % 1;
+		let d = (i + 0.5) / count * (2 * h + w), px, py; // walk the left side, bottom, right side
+		if (d < h) {px = x; py = y + d;}
+		else if (d < h + w) {px = x + d - h; py = y + h;}
+		else {px = x + w; py = y + h - (d - h - w);}
+		px += Math.sin(t * 5 + i) * size * 0.18;
+		py -= life * reach;
+		const r = size * (subtle ? 0.55 : 0.95) * (1 - life * 0.7);
+		ctx.globalAlpha = base * Math.sin(Math.PI * Math.min(1, life * 0.85 + 0.1));
+		ctx.drawImage(flameSprite(colors[i % colors.length]), px - r, py - r * 1.4, r * 2, r * 2.8);
+	}
+	ctx.restore();
+}
+function drawStreakStar(x, y, r, tier, now) { // bright star at tier 5, spinning at tier 6
+	const t = A.on ? now / 1000 : 0;
+	const glow = r * (2.4 + 0.2 * Math.sin(t * 4));
+	ctx.save();
+	ctx.translate(x, y);
+	ctx.drawImage(flameSprite("255,240,150"), -glow, -glow, glow * 2, glow * 2);
+	if (tier >= 6) ctx.rotate(t * 1.6);
+	ctx.beginPath();
+	for (let i = 0; i < 10; i++) {
+		const a = i * Math.PI / 5 - Math.PI / 2;
+		const d = i % 2 ? r * 0.45 : r;
+		ctx.lineTo(Math.cos(a) * d, Math.sin(a) * d);
+	}
+	ctx.closePath();
+	ctx.fillStyle = "#fffbe0";
+	ctx.fill();
+	ctx.lineWidth = 2;
+	ctx.strokeStyle = "#ffd21f";
+	ctx.stroke();
+	ctx.restore();
+}
 function send(g, n, b2b=0, lightning=false) {
+	const mult = Math.max(0.1, Math.min(10, Number(setup.garbageMultiplier) || 1));
+	n = Math.floor(n * mult);
+	b2b = Math.floor(b2b * mult);
 	if (n + b2b <= 0) return;
+	const boost = g === p ? STREAK_BOOST[streakTier()] : 0;
+	if (boost) { // fractions carry over, so small attacks still earn the bonus
+		const raw = (n + b2b) * boost + (g.boostCarry || 0);
+		const extra = Math.floor(raw + 1e-9);
+		g.boostCarry = raw - extra;
+		n += extra;
+		g.sent += extra;
+	}
 	for (const o of targetsOf(g)) {
 		const h = Math.floor(Math.random() * bw);
 		o.got += n + b2b;
@@ -790,6 +957,7 @@ function setlevel(cfg, i) { // set ai level
       function bump(cfg, d) { // set ai pps
       	cfg.pps = Math.min(20, Math.max(0.1, Math.round((cfg.pps + d) * 10) / 10));
       }
+      function hasReplay() {try {return !!localStorage.getItem("4wide-last-replay");} catch (e) {return false;}}
       function rows() { // menu rows
 	const m = modes[setup.mode];
 	const rs = [{type: "mode"}];
@@ -811,7 +979,8 @@ function setlevel(cfg, i) { // set ai level
 			rs.push({type: "randomize"});
 		}
 	}
-	rs.push({type: "width"}, {type: "height"}, {type: "spin"}, ...(setup.w == 4 && m.id != "online" ? [{type: "assist"}, {type: "trainer"}] : []), {type: "boards"}, {type: "pieces"}, {type: "controls"}, {type: "start"});
+	rs.push({type: "replay"});
+	rs.push({type: "multiplier"}, {type: "width"}, {type: "height"}, {type: "spin"}, ...(setup.w == 4 && m.id != "online" ? [{type: "assist"}, {type: "trainer"}] : []), {type: "boards"}, {type: "pieces"}, {type: "controls"}, {type: "start"});
 	return rs;
 }
       function immobile(g, matrix=g.curr.matrix, x=g.curr.x, y=g.curr.y) { // immobile check
@@ -2444,7 +2613,9 @@ function place(g) { // place down piece
 		ctx.rotate((g.tilt || 1) * Math.min(fell, 1.5) * 0.3);
 		ctx.translate(-cx, -cy);
 	}
+	const fire = g === p && !g.dead ? streakTier() : 0;
 	if (fell < 2) {
+		if (fire) drawFire(g.left, g.top, brw, brh, g.size, fire, now);
 		if (over && !g.dead) { // winner's board glows yellow
 			const k = Math.min(1, (now - over) / 500);
 			ctx.save();
@@ -2479,6 +2650,7 @@ function place(g) { // place down piece
 		const mw = 6 * u * (1 + 0.9 * spike(now - g.inAt, 60, 420)); // the meter fattens when garbage arrives
 		ctx.fillRect(g.left - 2 * u - mw, g.top + brh - g.dispIn * g.size, mw, g.dispIn * g.size);
 		drawfx(g);
+		if (fire >= 5) drawStreakStar(g.left + brw / 2, Math.max(g.size, g.top - g.size * 0.8), g.size * 0.75, fire, now);
 	}
 	ctx.restore();
 	ctx.globalAlpha = 1;
@@ -2503,6 +2675,10 @@ function place(g) { // place down piece
 	const qt = qf ? g.top + 1.4 * qs : g.top;
 	const hl = appear.hold == "left" ? g.left - 28 * u - 4 * qs : ql;
 	if (!gone) {
+		if (fire >= 3) {
+			drawFire(ql, qt, 4 * qs, 14 * qs, qs, fire, now);
+			drawFire(hl, appear.hold == "left" ? g.top : g.top + 15.8 * qs, 4 * qs, 2 * qs, qs, fire, now);
+		}
 		ctx.fillStyle = "#03000f";
 		ctx.fillRect(ql, qt, 4 * qs, 14 * qs);
 		const qoff = A.on ? (qf ? 3 : -3) * (1 - easeOutBack((now - g.qAt) * A.speed / 300)) : 0; // queue slides down a slot with a little bounce
@@ -2575,6 +2751,19 @@ function place(g) { // place down piece
 		});
 	}
 	ctx.globalAlpha = 1;
+	if (g.startT && g.placed > 0) {
+		const elapsed = Math.max(0.001, ((over || performance.now()) - g.startT) / 60000);
+		const apm = g.sent / elapsed;
+		const pps = g.placed / (elapsed * 60);
+		const eff = (pps * pps * (Math.pow(apm, 1.5) + g.lines) / Math.sqrt(g.placed)) / 4;
+		ctx.save();
+		ctx.textAlign = "left";
+		ctx.font = `bold ${Math.max(9, Math.round(13 * u))}px Kanchenjunga`;
+		ctx.fillStyle = "#ffe21f";
+		const sy = Math.min(canvas.height - 8, g.top + brh + 18 * u);
+		ctx.fillText(`APM ${apm.toFixed(1)}   PPS ${pps.toFixed(2)} (${g.placed})   EFF ${eff.toFixed(2)}`, g.left, sy);
+		ctx.restore();
+	}
 }
       function drawmenu(cw, ch) { // draw menu options
 	canvas.width = cw;
@@ -2587,6 +2776,9 @@ function place(g) { // place down piece
 	ctx.fillStyle = "#bdb7ff";
 	ctx.font = "bold 64px Kanchenjunga";
 	ctx.fillText("4-WIDE MANIA", cw / 2, ch * 0.12);
+	ctx.font = "bold 19px Kanchenjunga";
+	ctx.fillStyle = "#ffe21f";
+	ctx.fillText(SPLASH_TEXT, cw / 2, ch * 0.12 + 28);
 	const top = ch * 0.12 + 70;
 	const gap = Math.min(55, (ch * 0.8 - top - 50) / rs.length);
 	const fs = Math.max(11, Math.min(24, gap * 0.62));
@@ -2598,6 +2790,8 @@ function place(g) { // place down piece
 		else if (row.type == "solo") text = `Game:  < ${setup.solo} >`;
 		else if (row.type == "onmode") text = `Game:  < ${setup.onlineMode} >`;
 		else if (row.type == "cheese") text = `Garbage rows:  < ${cheeseRows()} >`;
+		else if (row.type == "multiplier") text = `Garbage multiplier:  < ${setup.garbageMultiplier.toFixed(1)}x >`;
+		else if (row.type == "replay") text = "Replays  >";
 		else if (row.type == "count") text = `${m.label}:  < ${setup.counts[m.id]} >`;
 		else if (row.type == "target") text = `Garbage target:  < ${setup.target == "even" ? "evenly spread" : "highest stack"} >`;
 		else if (row.type == "cpu") text = `CPU ${row.cpu + 1}:  < ${levels[cfg.level].name} >  ${cfg.pps.toFixed(1)} PPS`;
@@ -3002,6 +3196,10 @@ function render(time) { // render board
 	if (screen == "controls") {drawcontrols(cw, ch); requestAnimationFrame(render); return;}
 	if (screen == "settings") {drawhub(cw, ch); requestAnimationFrame(render); return;}
 	if (screen == "appearance") {drawappear(cw, ch); requestAnimationFrame(render); return;}
+	if (screen == "replays") {
+		drawlist(cw, ch, "Replays", [hasReplay() ? "Watch last replay" : "Watch last replay (none saved)", "Export last replay (.4wmr)", "Import replay", "Back"], replayMenuSel);
+		requestAnimationFrame(render); return;
+	}
 	if (screen == "menu") {
 		drawmenu(cw, ch);
 		drawReminder(cw, 28);
@@ -3010,7 +3208,9 @@ function render(time) { // render board
 	}
 	frameId += 1;
 	if (tour && over && !tour.champ && performance.now() >= tour.nextAt) tourAdvance();
+	if (screen == "play" && over && !expl && run && run.nextAt && performance.now() >= run.nextAt) start(); // next winstreak match
 	if (!expl) {stepB2BFlights(performance.now()); stepLightningFlights(performance.now());}
+	if (replayPlayback && screen == "play") replayStep(performance.now());
 	if (!over && !expl) {
 		const n = gs.length;
 		for (let k = 0; k < n; k++) { // rotate the order so no cpu always thinks first
@@ -3041,13 +3241,34 @@ function render(time) { // render board
 			}
 		}
 		const solo = modes[setup.mode].id == "solo";
-		if (solo ? p.dead || (run && run.done) : alive.length <= 1) { // round just ended
+		if (solo ? (setup.solo == "winstreak" ? p.dead || gs.some(g => g.ai && g.dead) : p.dead || (run && run.done)) : alive.length <= 1) { // round just ended
 			over = performance.now();
 			stopMusic();
 			if (alive.length == 1) alive[0].place = 1;
 			rateRound();
 			const lose = p.ai ? alive.length == 0 : p.dead;
-			sound(lose ? "Alose" : "Awin");
+			if (run && run.type == "winstreak" && p.dead) {
+				sound("Alose");
+				if (!replayPlayback) Object.assign(setup, {winstreakWins: 0, winstreakPps: 0.1, winstreakLevel: 0});
+				if (run) run.wins = 0;
+			} else if (!solo || setup.solo != "winstreak") sound(lose ? "Alose" : "Awin");
+			if (run && run.type == "winstreak" && !p.dead && gs.some(g => g.ai && g.dead)) {
+				const wins = run.wins + 1;
+				run.wins = wins; // so the end message shows the new streak
+				if (!replayPlayback) run.nextAt = performance.now() + 2500;
+				if (!replayPlayback) { // only real games change your streak
+					setup.winstreakWins = wins;
+					if (Math.random() < 0.1) setup.winstreakLevel = Math.min(levels.length - 1, (setup.winstreakLevel || 0) + 1);
+					else setup.winstreakPps = Math.min(20, Math.round(((setup.winstreakPps || 0.1) + 0.1) * 10) / 10);
+				}
+				const tier = Math.floor((wins - 1) / 12);
+				const semi = tier < 2 ? wins - (tier * 12 + 1) : Math.min(12, wins - 25);
+			const killName = tier == 0 ? "Akill" : tier == 1 ? "Akill2" : "Akill3";
+			const killKey = killPrep(killName, semi);
+			sound(killKey, 2 ** (semi / 12), ctx2.currentTime, 2);
+			}
+			if (!replayPlayback) saveReplay();
+			else replayPlayback.done = true;
 			if (tour) tourFinish();
 		}
 	}
@@ -3174,6 +3395,20 @@ function render(time) { // render board
 		const sk = A.on ? easeOutCubic((ot * A.speed - 0.35) / 0.5) : 1;
 		ctx.globalAlpha = sk;
 		ctx.fillText(sub, cw / 2, ch / 2 + 40 + 14 * (1 - sk));
+		const cpuFoes = gs.filter(g => g.ai && g.cfg);
+		if (cpuFoes.length && !NET.match) {
+			ctx.font = "bold 18px Kanchenjunga";
+			ctx.fillText("CPU MATCH STATS", cw / 2, ch / 2 + 82);
+			ctx.font = "15px Kanchenjunga";
+			cpuFoes.forEach((g, i) => {
+				const elapsed = Math.max(0.001, ((g.dead && g.diedAt ? g.diedAt : over) - g.startT) / 1000);
+				const apm = g.sent * 60 / elapsed;
+				const pps = g.placed / elapsed;
+				const cfg = g.cfg;
+				const line = `${g.name}  ${levels[cfg.level].name} (${Math.round(cpuRating(cfg))} rating)  ${cfg.pps.toFixed(1)} base PPS  |  ${apm.toFixed(1)} APM  ${pps.toFixed(2)} PPS  |  ${g.sent} sent  ${g.placed} pieces  |  #${g.place || "-"}`;
+				ctx.fillText(line, cw / 2, ch / 2 + 108 + i * 21, cw - 40);
+			});
+		}
 		ctx.globalAlpha = 1;
 	}
 	const cn = performance.now();
@@ -3482,7 +3717,7 @@ function render(time) { // render board
 	{id: "solo", name: "Singleplayer", human: true},
 	{id: "online", name: "Online", human: true, min: 0, max: 7, label: "CPUs"}
 ];
-const setup = {mode: 0, target: "even", counts: {arena: 3, brawl: 4, tourney: 16}, solo: "normal", cheese: 10, w: bw, h: bh, spinall: false, forceAllBoards: false, comboAssist: false, trainer: false, pieces: Object.fromEntries(names.map(n => [n, true])), cpus: Array.from({length: 8}, () => ({level: 0, pps: levels[0].pps}))};
+const setup = {mode: 0, target: "even", counts: {arena: 3, brawl: 4, tourney: 16}, solo: "normal", cheese: 10, garbageMultiplier: 1, winstreakWins: 0, winstreakPps: 0.1, winstreakLevel: 0, w: bw, h: bh, spinall: false, forceAllBoards: false, comboAssist: false, trainer: false, pieces: Object.fromEntries(names.map(n => [n, true])), cpus: Array.from({length: 8}, () => ({level: 0, pps: levels[0].pps}))};
 function saveBag() { // remember the chosen pieces even after the tab is closed
 	try {localStorage.setItem("4wide-bag", JSON.stringify(setup.pieces));} catch (e) {}
 }
@@ -3959,6 +4194,7 @@ let frameId = 0;
       	else if (a == "height") setup.h = Math.max(8, Math.min(40, setup.h + (+el.dataset.d)));
       	else if (a == "target") setup.target = setup.target == "high" ? "even" : "high";
       	else if (a == "spin") setup.spinall = !setup.spinall;
+	else if (a == "multiplier") setup.garbageMultiplier = Math.max(0.1, Math.min(10, Math.round((setup.garbageMultiplier + (+el.dataset.d) * 0.1) * 10) / 10));
       	if (a != "bag") {netSend({t: "cfg", s: netSettings()}); netRender();}
       }
       function netRender() {
@@ -4003,6 +4239,7 @@ let frameId = 0;
       ${setting("Board height", s.h, "height")}
       <div class="net-setting"><span>Target</span><button data-a="target">${s.target == "high" ? "Highest stack" : "Evenly spread"}</button></div>
       <div class="net-setting"><span>All spins</span><button data-a="spin">${s.spin ? "On" : "Off"}</button></div>
+		<div class="net-setting"><span>Garbage multiplier</span><div><button data-a="multiplier" data-d="-1">−</button><b>${(s.multiplier || 1).toFixed(1)}x</b><button data-a="multiplier" data-d="1">+</button></div></div>
       </div>
       <div class="row"><button data-a="cpu-customize">Customize CPUs &gt;</button></div>` : ""}
       <div class="sub">${host ? "Bag (click to change)" : "Bag"}</div>
@@ -4023,7 +4260,7 @@ let frameId = 0;
       		netConnect(code, name);
       	} else if (a == "start") {
       		if (NET.host == NET.id && NET.players.length + netBotCount() >= 2) {NET.err = ""; netSend({t: "start", s: netSettings()});}
-      	} else if (["game", "cpus", "width", "height", "target", "spin"].includes(a)) {
+      	} else if (["game", "cpus", "width", "height", "target", "spin", "multiplier"].includes(a)) {
       		netChangeSetting(a, el);
       	} else if (a == "cpu-customize") {
       	NET.view = "cpus"; netRender();
@@ -4095,21 +4332,22 @@ let frameId = 0;
       	}
       }
       function netSettings() { // the host's menu settings, shared with everyone at the start of a round
-      	return {w: setup.w, h: setup.h, spin: !!setup.spinall, target: setup.target == "high" ? "high" : "even", pieces: names.filter(n => setup.pieces[n]).join(""), mode: setup.onlineMode == "lightning" ? "lightning" : "normal", cpus: setup.cpus.slice(0, setup.counts.online).map(c => ({level: c.level, pps: c.pps}))};
+      	return {w: setup.w, h: setup.h, spin: !!setup.spinall, multiplier: setup.garbageMultiplier, target: setup.target == "high" ? "high" : "even", pieces: names.filter(n => setup.pieces[n]).join(""), mode: setup.onlineMode == "lightning" ? "lightning" : "normal", cpus: setup.cpus.slice(0, setup.counts.online).map(c => ({level: c.level, pps: c.pps}))};
       }
       function netApplySettings(s) {
       	if (!s) return;
-      	if (!NET.prev) NET.prev = {w: setup.w, h: setup.h, spinall: setup.spinall, target: setup.target, pieces: {...setup.pieces}};
+      	if (!NET.prev) NET.prev = {w: setup.w, h: setup.h, spinall: setup.spinall, target: setup.target, garbageMultiplier: setup.garbageMultiplier, pieces: {...setup.pieces}};
       	setup.w = Math.min(20, Math.max(4, Math.trunc(s.w) || 4));
       	setup.h = Math.min(40, Math.max(8, Math.trunc(s.h) || 24));
       	setup.spinall = !!s.spin;
+      	setup.garbageMultiplier = Math.max(0.1, Math.min(10, Number(s.multiplier) || 1));
       	setup.target = s.target == "high" ? "high" : "even";
       	const list = [...String(s.pieces || "")].filter(c => names.includes(c));
       	if (list.length) for (const n of names) setup.pieces[n] = list.includes(n);
       }
       function netRestoreSettings() { // give the player their own menu settings back
       	if (!NET.prev) return;
-      	setup.w = NET.prev.w; setup.h = NET.prev.h; setup.spinall = NET.prev.spinall; setup.target = NET.prev.target;
+      	setup.w = NET.prev.w; setup.h = NET.prev.h; setup.spinall = NET.prev.spinall; setup.target = NET.prev.target; setup.garbageMultiplier = NET.prev.garbageMultiplier;
       	Object.assign(setup.pieces, NET.prev.pieces);
       	NET.prev = null;
       }
@@ -4319,6 +4557,7 @@ let frameId = 0;
       document.fonts.add(font);
       let loop = requestAnimationFrame(render);
       window.onkeydown = (event) => {
+	replayEvent("down", event.key);
 	if (NET.ui) { // the online window is open: let it take the keyboard
 		if (event.key == "Escape" && NET.view != "count") netHide();
 		if (!event.target || !/^(INPUT|TEXTAREA|SELECT|BUTTON|SUMMARY)$/.test(event.target.tagName)) event.preventDefault();
@@ -4328,6 +4567,18 @@ let frameId = 0;
 	if (event.repeat) return;
 	pres[event.key] = true;
 	const step = event.key == "-" ? -0.1 : event.key == "=" ? 0.1 : event.key == "_" ? -1 : event.key == "+" ? 1 : 0;
+	if (screen == "replays") {
+		if (event.key == "Escape") {screen = "menu"; return;}
+		if (event.key == "ArrowUp") replayMenuSel = (replayMenuSel + 3) % 4;
+		else if (event.key == "ArrowDown") replayMenuSel = (replayMenuSel + 1) % 4;
+		else if (event.key == "Enter" || event.key == " ") {
+			if (replayMenuSel == 0 && hasReplay()) playReplay();
+			else if (replayMenuSel == 1 && hasReplay()) exportReplay();
+			else if (replayMenuSel == 2) importReplay();
+			else if (replayMenuSel == 3) screen = "menu";
+		}
+		return;
+	}
 	if (screen == "menu") {
 		const rs = rows();
 		sel = Math.min(sel, rs.length - 1);
@@ -4352,6 +4603,7 @@ let frameId = 0;
 			else if (row.type == "pps") bump(cfg, d * (event.shiftKey ? 1 : 0.1));
 			else if (row.type == "width") setup.w = Math.min(20, Math.max(4, setup.w + d * (event.shiftKey ? 5 : 1)));
 			else if (row.type == "height") setup.h = Math.min(40, Math.max(8, setup.h + d * (event.shiftKey ? 5 : 1)));
+			else if (row.type == "multiplier") setup.garbageMultiplier = Math.max(0.1, Math.min(10, Math.round((setup.garbageMultiplier + d * 0.1) * 10) / 10));
 			else if (row.type == "spin") setup.spinall = !setup.spinall;
 			else if (row.type == "assist") setup.comboAssist = !setup.comboAssist;
 			else if (row.type == "trainer") setup.trainer = !setup.trainer;
@@ -4369,6 +4621,8 @@ let frameId = 0;
 		} else if (row.type == "pieces" && names.includes(key.toUpperCase())) {
 			bagc = names.indexOf(key.toUpperCase());
 			bagt(bagc);
+		} else if (row.type == "replay" && (key == "Enter" || key == " ")) {
+			screen = "replays"; replayMenuSel = 0;
 		} else if (row.type == "controls" && (key == "Enter" || key == " ")) {
 			screen = "settings"; hsel = 0;
 		} else if (key == "Enter" || key == " ") {
@@ -4379,13 +4633,16 @@ let frameId = 0;
 	if (screen == "settings") {hubkey(event); return;}
 	if (screen == "appearance") {appkey(event); return;}
 	if (screen == "controls") {ctlkey(event); return;}
+	if (over && modes[setup.mode].id == "solo" && setup.solo == "winstreak" && p.dead && event.key != "m" && event.key != "M" && event.key != "Escape") return;
 	if (event.key == "r" || event.key == "R") {
 		if (NET.match) {netRematch(); return;}
+		if (event.isTrusted) replayPlayback = null; // your own R starts a real game
 		start();
 		return;
 	} else if (event.key == "m" || event.key == "M" || event.key == "Escape") {
 		if (NET.match) {netQuit(); return;}
 		expl = null;
+		replayPlayback = null;
 		screen = "menu";
 		return;
 	} else if (actionof(event.key) == "explain") {
@@ -4430,6 +4687,7 @@ let frameId = 0;
 	if (!p.dead) inputstep(performance.now()); // fresh time, so a 0F DCD does not delay it; held keys act at once on a new, rotated or held piece
 };
       window.onkeyup = (event) => {
+		replayEvent("up", event.key);
       	delete pres[event.key];
       	const act = actionof(event.key);
       	const now = performance.now();
