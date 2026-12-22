@@ -265,6 +265,7 @@
         if (!replayPlayback || replayPlayback.done) return;
         while (replayPlayback.eventAt < replayPlayback.events.length && replayPlayback.events[replayPlayback.eventAt].t <= now - replayPlayback.at) {
           const e = replayPlayback.events[replayPlayback.eventAt++];
+          if (e.type == "sdpc") {setSdpc(e.key); continue;}
           const fake = {key: e.key, repeat: false, shiftKey: !!e.shiftKey, isReplayEvent: true, target: {tagName: "BODY"}, preventDefault(){}};
           const before = replaySimNow;
           if (replayPlayback.version >= 2) replaySimNow = replayPlayback.at + e.t;
@@ -609,6 +610,18 @@ let lightningFlights = [];
       	const data = await response.arrayBuffer();
       	sounds[name] = await ctx2.decodeAudioData(data);
       }
+      const AUDIO_KEY = "4wide-audio";
+      const volume = {music: 100, sfx: 100}; // percent, set in Settings > Audio
+      try {
+      	const d = JSON.parse(localStorage.getItem(AUDIO_KEY));
+      	for (const k in volume) if (d && Number.isFinite(d[k])) volume[k] = Math.min(100, Math.max(0, Math.round(d[k])));
+      } catch (e) {}
+      const volumeOf = k => volume[k] / 100;
+      function setVolume(k, v) { // change and remember a volume; applies to music that is already playing
+      	volume[k] = Math.min(100, Math.max(0, v));
+      	if (musicGain) musicGain.gain.value = volumeOf("music");
+      	try {localStorage.setItem(AUDIO_KEY, JSON.stringify(volume));} catch (e) {}
+      }
       function sound(name, rate=1, when=ctx2.currentTime, vol=1) { // play sound
       	const buffer = sounds[name];
       	if (!buffer) return;
@@ -617,7 +630,7 @@ let lightningFlights = [];
       		const gain = ctx2.createGain();
       		source.buffer = buffer;
       		source.playbackRate.value = rate;
-      		gain.gain.value = 0.5*vol;
+      		gain.gain.value = 0.5*vol*volumeOf("sfx");
       		source.connect(gain);
       		gain.connect(ctx2.destination);
       		source.start(Math.max(when, ctx2.currentTime));
@@ -692,6 +705,7 @@ let lightningFlights = [];
 		sound(key, 2 ** (semi / 12), ctx2.currentTime, vol);
 	}
 	  let musicSource = null;
+	  let musicGain = null;
 		let musicPending = false;
 		function startMusic() {
 			if (musicSource || musicPending || over || screen != "play") return;
@@ -704,7 +718,8 @@ let lightningFlights = [];
 				const gain = ctx2.createGain();
 				source.buffer = sounds.Amusic;
 				source.loop = true;
-				gain.gain.value = 1;
+				gain.gain.value = volumeOf("music");
+				musicGain = gain;
 				source.connect(gain);
 				gain.connect(ctx2.destination);
 				source.start();
@@ -718,6 +733,7 @@ let lightningFlights = [];
 			musicSource.stop();
 			musicSource.disconnect();
 			musicSource = null;
+			musicGain = null;
 		}
 		(async () => {await Promise.all([ // preload sounds
 			load("A1lines", "4_1LINES.mp3"),
@@ -809,8 +825,132 @@ let lightningFlights = [];
 				down: false, placed: 0, lastPlaceAt: 0, ppsNow: 0, planAtk: 0, holdT: 0, heldMs: 0, holdDebt: false, read: null, readAt: 0
 			};
 		}
+// ---- secret: SDPC loop (Konami code on a 10x20 board) ----
+// each cycle is 20 pieces: T-spin single, T-spin double, then 6 pieces to a perfect clear, so it repeats forever.
+// every solution below is dealt once, in shuffled order, before any repeats; the queue is rigged to match
+const SDPC_SOLUTIONS = [ // [normal, mirrored] x [first T-spin single, T-spin double, perfect clear]; each piece is a letter and its cells (y * 10 + x)
+	[
+		["I160.170.180.190 J171.172.181.191 L182.183.184.192 O188.189.198.199 S158.168.169.179 T176.177.178.187 Z185.186.196.197", "I160.170.180.190 J172.182.183.184 L171.181.191.192 O188.189.198.199 S158.168.169.179 T176.177.178.187 Z185.186.196.197"],
+		["I139.149.159.169 J161.171.172.173 L150.151.152.160 O147.148.157.158 S156.166.167.177 T174.175.176.185 Z183.184.194.195"],
+		["I155.156.157.158 J150.160.161.162 L183.184.185.193 S165.166.174.175 T151.152.153.182 Z154.163.164.173", "I155.156.157.158 J152.162.163.164 O150.151.160.161 S165.166.174.175 T173.182.183.193 Z153.154.184.185", "I155.156.157.158 J173.183.184.185 L162.163.164.182 O150.151.160.161 S165.166.174.175 T152.153.154.193", "I155.156.157.158 J165.166.175.185 L154.162.163.164 O150.151.160.161 T182.183.184.193 Z152.153.173.174", "I155.156.157.158 J165.166.175.185 L153.154.164.174 O150.151.160.161 S152.162.163.173 T182.183.184.193", "I155.156.157.158 J165.166.175.185 L153.154.164.174 O150.151.160.161 S152.162.163.193 T173.182.183.184", "I155.156.157.158 J165.166.175.185 L153.154.174.184 O150.151.160.161 S152.182.183.193 T162.163.164.173", "I155.156.157.158 J165.166.175.185 L152.153.154.182 O150.151.160.161 T162.163.164.173 Z174.183.184.193", "I155.156.157.158 J165.166.175.185 L164.182.183.184 O150.151.160.161 T152.153.154.193 Z162.163.173.174", "I155.156.157.158 J165.166.175.185 L153.154.164.184 O150.151.160.161 S152.182.183.193 Z162.163.173.174", "I155.156.157.158 J173.174.175.185 L164.165.166.184 O150.151.160.161 S162.182.183.193 T152.153.154.163", "I155.156.157.158 L152.153.154.162 O150.151.160.161 S165.166.174.175 T173.182.183.193 Z163.164.184.185", "I155.156.157.158 L152.153.154.162 O150.151.160.161 S165.166.184.185 T173.182.183.193 Z163.164.174.175", "I155.156.157.158 J152.153.162.182 L183.184.185.193 O150.151.160.161 S165.166.174.175 Z154.163.164.173", "I155.156.157.158 J153.154.163.193 L152.162.182.183 O150.151.160.161 T164.165.166.175 Z173.174.184.185", "I162.163.164.165 J173.174.175.185 L156.157.158.166 O150.151.160.161 S152.182.183.193 T153.154.155.184", "I162.163.164.165 J155.175.184.185 L156.157.158.166 O150.151.160.161 S173.174.182.183 T152.153.154.193", "I162.163.164.165 J153.154.155.185 L156.157.158.166 O150.151.160.161 S152.182.183.193 T173.174.175.184", "I162.163.164.165 J153.154.155.175 L156.157.158.166 O150.151.160.161 S152.182.183.193 Z173.174.184.185", "I182.183.184.185 J153.154.155.165 L156.157.158.166 O150.151.160.161 S152.162.163.193 T164.173.174.175", "I155.165.175.185 J162.163.164.184 L156.157.158.166 O150.151.160.161 S173.174.182.183 T152.153.154.193", "I155.165.175.185 J152.153.154.164 L156.157.158.166 O150.151.160.161 T182.183.184.193 Z162.163.173.174", "I152.153.154.155 J173.174.175.185 L156.157.158.166 O150.151.160.161 S162.182.183.193 T163.164.165.184", "J173.174.175.185 L156.157.158.166 O150.151.160.161 S162.182.183.193 T152.153.154.163 Z155.164.165.184", "I152.153.154.155 J165.175.184.185 L156.157.158.166 O150.151.160.161 S173.174.182.183 T162.163.164.193", "J165.175.184.185 L156.157.158.166 O150.151.160.161 S152.182.183.193 T153.154.155.164 Z162.163.173.174", "J153.154.155.185 L156.157.158.166 O150.151.160.161 S152.182.183.193 T162.163.164.173 Z165.174.175.184", "I152.153.154.155 J163.164.165.185 L156.157.158.166 O150.151.160.161 S162.182.183.193 T173.174.175.184", "I152.153.154.155 J163.164.165.175 L156.157.158.166 O150.151.160.161 S162.182.183.193 Z173.174.184.185"],
+	],
+	[
+		["I169.179.189.199 J185.186.187.197 L177.178.188.198 O180.181.190.191 S183.184.192.193 T171.172.173.182 Z151.160.161.170", "I169.179.189.199 J178.188.197.198 L177.185.186.187 O180.181.190.191 S183.184.192.193 T171.172.173.182 Z151.160.161.170"],
+		["I130.140.150.160 J157.158.159.169 L168.176.177.178 O141.142.151.152 S185.186.194.195 T173.174.175.184 Z153.162.163.172"],
+		["I151.152.153.154 J155.165.166.167 L163.164.174.184 O158.159.168.169 S156.157.175.176 T185.186.187.196", "I151.152.153.154 J155.156.157.167 O158.159.168.169 S165.166.174.175 T176.186.187.196 Z163.164.184.185", "I151.152.153.154 J155.156.157.167 O158.159.168.169 S165.166.184.185 T176.186.187.196 Z163.164.174.175", "I151.152.153.154 J184.185.186.196 L159.167.168.169 S155.165.166.176 T156.157.158.187 Z163.164.174.175", "I151.152.153.154 J184.185.186.196 L156.157.167.187 O158.159.168.169 S155.165.166.176 Z163.164.174.175", "I151.152.153.154 L157.165.166.167 O158.159.168.169 S155.156.184.185 T176.186.187.196 Z163.164.174.175", "I151.152.153.154 J165.166.167.187 L176.184.185.186 O158.159.168.169 T155.156.157.196 Z163.164.174.175", "I151.152.153.154 J163.164.165.185 L174.175.176.184 O158.159.168.169 T155.156.157.166 Z167.186.187.196", "I151.152.153.154 J165.185.186.187 L163.164.174.184 O158.159.168.169 S166.167.175.176 T155.156.157.196", "I151.152.153.154 J155.156.165.185 L163.164.174.184 O158.159.168.169 S166.167.175.176 Z157.186.187.196", "I151.152.153.154 J155.156.157.187 L163.164.174.184 O158.159.168.169 S175.185.186.196 T165.166.167.176", "I151.152.153.154 J155.156.165.175 L163.164.174.184 O158.159.168.169 T176.185.186.187 Z157.166.167.196", "I151.152.153.154 J155.156.175.185 L163.164.174.184 O158.159.168.169 T165.166.167.176 Z157.186.187.196", "I151.152.153.154 J155.156.165.175 L163.164.174.184 O158.159.168.169 T185.186.187.196 Z157.166.167.176", "I151.152.153.154 J157.167.186.187 L155.156.166.196 O158.159.168.169 S175.176.184.185 T163.164.165.174", "I164.165.166.167 J151.152.153.163 L174.175.176.184 O158.159.168.169 T154.155.156.185 Z157.186.187.196", "I164.165.166.167 J151.152.153.163 L154.174.184.185 O158.159.168.169 T155.156.157.196 Z175.176.186.187", "I164.165.166.167 J151.152.153.163 L154.155.156.174 O158.159.168.169 S175.176.184.185 Z157.186.187.196", "I164.165.166.167 J151.152.153.163 L154.155.156.184 O158.159.168.169 T174.175.176.185 Z157.186.187.196", "I184.185.186.187 J151.152.153.163 L154.155.156.164 O158.159.168.169 T165.174.175.176 Z157.166.167.196", "I154.164.174.184 J151.152.153.163 L155.156.157.165 O158.159.168.169 S166.167.175.176 T185.186.187.196", "I154.164.174.184 J151.152.153.163 L165.166.167.185 O158.159.168.169 T155.156.157.196 Z175.176.186.187", "I154.155.156.157 J151.152.153.163 L164.174.184.185 O158.159.168.169 T165.166.167.196 Z175.176.186.187", "J151.152.153.163 L164.174.184.185 O158.159.168.169 S166.167.175.176 T154.155.156.165 Z157.186.187.196", "J151.152.153.163 L174.175.176.184 O158.159.168.169 S154.164.165.185 T155.156.157.166 Z167.186.187.196", "I154.155.156.157 J151.152.153.163 L174.175.176.184 O158.159.168.169 T164.165.166.185 Z167.186.187.196", "I154.155.156.157 J151.152.153.163 L164.165.166.174 O158.159.168.169 S175.176.184.185 Z167.186.187.196", "J151.152.153.163 L154.155.156.184 O158.159.168.169 S164.174.175.185 T165.166.167.176 Z157.186.187.196", "I154.155.156.157 J151.152.153.163 L164.165.166.184 O158.159.168.169 T174.175.176.185 Z167.186.187.196"],
+	],
+];
+function sdpcDeal(g, id, size) { // next card from a shuffled deck of solution numbers
+	let deck = g.sdpcDecks[id];
+	if (!deck || !deck.length) deck = g.sdpcDecks[id] = shuffle(Array.from({length: size}, (_, i) => i), g.sdpcRng);
+	return deck.pop();
+}
+function sdpcOrder(rows, map, left, spinLast) { // a random playable order for the placements in `left`, with the inputs for each
+	if (!left.length) return [];
+	for (const piece of shuffle(left.slice(), g_rng)) {
+		const rest = left.filter(o => o !== piece);
+		if (spinLast && piece.name == "T" && rest.length) continue; // the T goes in last, as the spin
+		const cellsNow = piece.cells.map(c => [c % 10, map.indexOf(Math.floor(c / 10))]);
+		if (cellsNow.some(([, y]) => y < 0)) continue;
+		const want = cellsNow.map(([x, y]) => y * 10 + x).sort((a, b) => a - b).join();
+		const move = moves(rows, piece.name).find(m => (!spinLast || piece.name != "T" || m.spin) && cellsOf(piece.name, m).map(([x, y]) => y * 10 + x).sort((a, b) => a - b).join() == want);
+		if (!move) continue;
+		const after = stick(rows, cellsOf(piece.name, move));
+		if (spinLast && (after.lines > 0) != (piece.name == "T")) continue;
+		const path = route(rows, piece.name, spawnx, spawny, 0, move);
+		if (!path) continue;
+		const filled = rows.slice();
+		for (const [x, y] of cellsNow) filled[y] |= 1 << x;
+		const nextMap = map.filter((_, y) => filled[y] != full);
+		while (nextMap.length < bh) nextMap.unshift(-1);
+		const tail = sdpcOrder(after.rows, nextMap, rest, spinLast);
+		if (tail) return [{name: piece.name, moves: [...path, "drop"]}, ...tail];
+	}
+	return null;
+}
+let g_rng = Math.random; // the board being planned for supplies its own seeded generator, so replays match
+function sdpcCycle(g) { // append one full loop to this board's queue
+	g_rng = g.sdpcRng;
+	const count = SDPC_SOLUTIONS[0][2].length;
+	const pick = sdpcDeal(g, "pc", count * 2); // the perfect clear decides whether this loop is mirrored
+	const side = pick < count ? 0 : 1;
+	let rows = Array(bh).fill(0);
+	for (let phase = 0; phase < 3; phase++) {
+		const list = SDPC_SOLUTIONS[side][phase];
+		const solution = list[phase == 2 ? pick % count : sdpcDeal(g, side + "-" + phase, list.length)];
+		const pieceList = solution.split(" ").map(t => ({name: t[0], cells: t.slice(1).split(".").map(Number)}));
+		const order = sdpcOrder(rows, [...Array(bh).keys()], pieceList, phase < 2);
+		g.sdpcQueue.push(...order);
+		for (const piece of pieceList) for (const c of piece.cells) rows[Math.floor(c / 10)] |= 1 << (c % 10);
+		if (phase < 2) rows = stick(rows, []).rows; // the spin's line clears; the perfect clear ends empty
+	}
+}
+function sdpcStart(g, seed) { // fresh queue and decks for a board entering the loop
+	g.sdpcRng = mulberry32(seed);
+	g.sdpcQueue = [];
+	g.sdpcDecks = {};
+	g.bag = [];
+}
+const KONAMI = ["ArrowUp", "ArrowUp", "ArrowDown", "ArrowDown", "ArrowLeft", "ArrowRight", "ArrowLeft", "ArrowRight", "b", "a"];
+let konamiKeys = [];
+let sdpcArmed = false; // applies to every 10x20 round started while on
+function sdpcWanted(d) { // should this new board run the loop? replays carry their own answer
+	if (d.sdpc !== undefined) return d.sdpc;
+	const on = sdpcArmed && !replayPlayback && !NET.match && bw == 10 && bh == 20 && !!d.cfg;
+	return on ? 1 + Math.floor(nativeRandom() * 1e9) : false; // the number seeds which solutions come up
+}
+function setSdpc(seed) { // switch the CPUs of the running round in (a seed) or out (0) of the loop
+	const on = !!seed;
+	for (const [i, g] of gs.entries()) {
+		if (!g.ai || g.remote || g.dead || !!g.sdpc == on) continue;
+		endBolt(g);
+		g.sdpc = on;
+		g.plan = g.job = null;
+		g.holdT = 0;
+		if (on) { // the loop only works from an empty board
+			g.board = Array.from({length: bh}, () => Array(bw).fill(null));
+			g.pending = [];
+			g.lc = [];
+			g.held = {};
+			g.combo = 0;
+			sdpcStart(g, seed + i);
+			spawn(g);
+		} else g.bag = bagf([]);
+	}
+	if (gs.some(g => g.ai)) unrated = true;
+}
+function sdpcStep(g, time) { // play the next book placement at the cpu's chosen speed
+	const period = 1000 / g.cfg.pps;
+	if (!g.plan) {
+		g.plan = g.sdpcNow.moves.slice();
+		g.born = time;
+		g.step = Math.min(100, period * 0.6 / g.plan.length);
+		g.next = time + g.step;
+	}
+	while (g.plan && time >= g.next) {
+		if (g.plan[0] == "drop" && time < g.born + period) return;
+		const act = g.plan.shift();
+		cpuAction(g, act);
+		if (act == "drop") g.plan = null;
+		else g.next += g.step;
+	}
+}
+function konami(key) { // watch for the code; works in the menu or during an offline game
+	konamiKeys = [...konamiKeys, norm(key)].slice(-KONAMI.length);
+	if (konamiKeys.join() != KONAMI.join()) return;
+	konamiKeys = [];
+	if (setup.w != 10 || setup.h != 20 || (screen != "menu" && screen != "play") || NET.match) return;
+	sdpcArmed = !sdpcArmed;
+	if (screen == "play" && !over && !expl) {
+		const seed = sdpcArmed ? 1 + Math.floor(nativeRandom() * 1e9) : 0;
+		replayEvent("sdpc", seed);
+		setSdpc(seed);
+	}
+	netToast(sdpcArmed ? "SDPC loop unlocked!" : "SDPC loop off");
+}
 function setgames(defs, soloType) { // create the boards for a round
 	stopBolts();
+	defs = defs.map(d => ({...d, sdpc: sdpcWanted(d)})); // decided once, so the replay records the same answer
 	if (!replayPlayback && !NET.match) {
 		if (replaySeriesRecording && replaySeriesRecording.matches.length) {
 			const previous = replaySeriesRecording.matches[replaySeriesRecording.matches.length - 1];
@@ -820,7 +960,7 @@ function setgames(defs, soloType) { // create the boards for a round
 		const at = startedMidFrame ? activeFrameTime : gameNow();
 		replayRecording = {
 			version:2, kind:"match", at, setup:JSON.parse(JSON.stringify(setup)), controls:replayControlsSnapshot(),
-			participants:defs.map(d => ({name:d.name, cfg:d.cfg ? {...d.cfg} : null, remote:!!d.remote, pid:d.pid || null, bot:!!d.bot})),
+			participants:defs.map(d => ({name:d.name, cfg:d.cfg ? {...d.cfg} : null, remote:!!d.remote, pid:d.pid || null, bot:!!d.bot, sdpc:d.sdpc})),
 			soloType:soloType || null,
 			frameIdStart:startedMidFrame ? frameId - 1 : frameId,
 			frames:startedMidFrame ? [Math.max(0, Math.round((activeFrameTime - at) * 1000) / 1000)] : [],
@@ -836,6 +976,8 @@ function setgames(defs, soloType) { // create the boards for a round
 		g.bot = !!d.bot;
 		g.name = d.name;
 		g.ent = d.ent || null;
+		g.sdpc = d.sdpc;
+		if (g.sdpc) sdpcStart(g, g.sdpc);
 		if (d.cfg) g.vol = 0.5 / Math.sqrt(Math.max(1, nc - 1));
 		return g;
 	});
@@ -853,10 +995,11 @@ function setgames(defs, soloType) { // create the boards for a round
 	surgeHits = [];
 	expl = null;
 	celebrateFor = 0;
-	unrated = false;
 	unrated = bw == 4 && (setup.comboAssist || setup.trainer);
+	if (bagp().length < RATED_MIN_PIECES) unrated = true; // small bags are too easy to farm rating with
 	if (NET.match) unrated = true; // online rounds never change your CPU rating
 	if (soloType == "winstreak") unrated = true; // winstreak never changes your rating
+	if (gs.some(g => g.sdpc)) unrated = true;
 	potCache = new Map();
 	const t0 = gameNow();
 	for (const g of gs) {g.startT = t0; g.rate = g.ai ? cpuRating(g.cfg) : 0;}
@@ -1127,7 +1270,7 @@ function syncBolts() { // every track keeps running in time, muted unless it's t
 			b.gain.connect(ctx2.destination);
 			b.src.start(0, Math.max(0, offset));
 		}
-		if (b.gain) b.gain.gain.value = b === heard ? 2.4 : 0;
+		if (b.gain) b.gain.gain.value = b === heard ? 2.4 * volumeOf("sfx") : 0;
 	}
 }
 function spikeLift(hud, now) { // snaps up 12px, glides back
@@ -1196,6 +1339,7 @@ function stackh(g) { // height of a board's stack
 	return top < 0 ? 0 : bh - top;
 }
 function recv(o, n, hole, b2b=0, from=null) { // receive normal garbage now; B2B surge only counts once it lands
+	if (o.sdpc) return; // the loop cannot take garbage
 	const flying = b2b > 0 && from;
 	const now = gameNow();
 	const total = flying ? n : n + b2b;
@@ -1710,9 +1854,10 @@ function explainText(g) { // why the trainer picked this spot, using only as muc
 function toggleExplain() { // pause / resume the trainer explanation
 	if (expl) {
 		const d = gameNow() - expl.at;
+		if (!expl.text && replayRecording) replayRecording.at += d; // a plain pause is cut out of the replay
 		for (const g of gs) {
 			if (g.bolt) g.bolt.at += d;
-			for (const k of ["startT", "last", "lockat", "qAt", "spawnAt", "born", "next", "diedAt", "inAt", "fxt"]) if (g[k]) g[k] += d;
+			for (const k of ["startT", "last", "lockat", "qAt", "spawnAt", "born", "next", "diedAt", "inAt", "fxt", "holdT", "holdAt", "lcAt", "rotAt", "lastPlaceAt", "grace"]) if (g[k]) g[k] += d;
 			if (g.pop && g.pop.born) g.pop.born += d;
 			if (g.fl) for (const f of g.fl) f.born += d;
 		}
@@ -1723,6 +1868,25 @@ function toggleExplain() { // pause / resume the trainer explanation
 	}
 	if (over || !p || p.ai || p.dead || !trainOn(p) || !p.curr.name) return;
 	expl = {at: gameNow(), text: explainText(p)};
+}
+function togglePause() { // P: freeze an offline game
+	if (expl) {
+		if (!expl.text) toggleExplain(); // resumes and shifts every timer
+		return;
+	}
+	if (!over && !NET.match) expl = {at: gameNow(), text: null};
+}
+function drawPause(cw, ch) {
+	ctx.save();
+	ctx.fillStyle = "rgba(0, 0, 0, 0.55)";
+	ctx.fillRect(0, 0, cw, ch);
+	ctx.textAlign = "center";
+	ctx.fillStyle = "#bdb7ff";
+	ctx.font = "bold 64px Kanchenjunga";
+	ctx.fillText("PAUSED", cw / 2, ch / 2);
+	ctx.font = "bold 20px Kanchenjunga";
+	ctx.fillText("P  resume     R  restart     M  menu", cw / 2, ch / 2 + 40);
+	ctx.restore();
 }
 function drawExplain(cw, ch) { // pause panel with the explanation
 	ctx.save();
@@ -1759,7 +1923,11 @@ function drawExplain(cw, ch) { // pause panel with the explanation
 	ctx.restore();
 }
 function spawn(g) { // spawn next piece
-      	bagf(g.bag);
+      	if (g.sdpc) { // the loop deals its own pieces, and the queue shows what is really coming
+      		while (g.sdpcQueue.length < 18) sdpcCycle(g);
+      		g.sdpcNow = g.sdpcQueue.shift();
+      		g.bag = [g.sdpcNow, ...g.sdpcQueue.slice(0, 16)].map(step => step.name);
+      	} else bagf(g.bag);
       	g.rotated = false;
       	const next = g.bag.shift();
       	g.qAt = gameNow();
@@ -1828,22 +1996,6 @@ function spawnhit(rows, name) { // would a piece spawning on these rows top out
 	}
 	return false;
 }
-function lost(g) { // can't continue the combo and garbage tops you out wherever you place
-	const opts = options(g);
-	if (opts.length == 0) return false;
-	const rows = g.board.map(r => r.reduce((m, c, x) => c ? m | 1 << x : m, 0));
-	const res = opts.map(o => ({...stick(rows, o.cells), next: o.next}));
-	if (res.some(r => r.lines > 0)) return false;
-	const add = [];
-	for (const chunk of g.pending) {
-		for (let i = 0; i < chunk.n && add.length < cap; i++) add.push(full & ~(1 << chunk.hole));
-	}
-	if (add.length == 0) return false;
-	return res.every(r => {
-		for (let i = 0; i < add.length; i++) if (r.rows[i]) return true;
-		return spawnhit(r.rows.slice(add.length).concat(add), r.next);
-	});
-}
 function place(g) { // place down piece
       	const spin = spinCheck(g, g.curr.name, g.curr.matrix, g.curr.x, g.curr.y, g.rotated);
       	const cells = [];
@@ -1883,7 +2035,6 @@ function place(g) { // place down piece
       	else g.lc = [];
       	bounce(g, lines);
       	spawn(g);
-      	if (!g.dead && lost(g)) g.dead = true;
       }
       function move(g, dx, dy, kick=false) { // move piece
       	if (collision(g, g.curr.matrix, g.curr.x + dx, g.curr.y + dy) && !kick) {
@@ -2739,6 +2890,7 @@ function place(g) { // place down piece
       let spent = 0;
       function cpu(g, time) { // ai play
       	if (g.dead || !g.curr.name) return;
+      	if (g.sdpc) {sdpcStep(g, time); return;}
       	const period = 1000 / aiPps(g);
       	if (!g.plan) {
       		if (thinkFrame != frameId) {thinkFrame = frameId; spent = 0;}
@@ -3148,7 +3300,7 @@ function place(g) { // place down piece
 	}
 	ctx.globalAlpha = 1;
 	if (g.startT && g.placed > 0) {
-		const elapsed = Math.max(0.001, ((over || gameNow()) - g.startT) / 60000);
+		const elapsed = Math.max(0.001, ((over || (expl ? expl.at : gameNow())) - g.startT) / 60000);
 		const apm = g.sent / elapsed;
 		const pps = g.placed / (elapsed * 60);
 		const eff = (pps * pps * (Math.pow(apm, 1.5) + g.lines) / Math.sqrt(g.placed)) / 4;
@@ -3423,7 +3575,7 @@ let surgeHits = []; // landing bursts
 function stepB2BFlights(now) { // land the flights: this is when the lines join the pending garbage
 	b2bFlights = b2bFlights.filter(f => {
 		if (now - f.born < f.duration) return true;
-		if (!f.to.dead) {
+		if (!f.to.dead && !f.to.sdpc) {
 			const at = surgePoint(f, 1);
 			if (f.visual) {surgeHits.push({x: at.x, y: at.y, r: surgeRadius(f) * surgeFit(f), born: now}); return false;} // online lightning: just the picture of the stars on a board that is not mine
 			if (f.to.bolt) {
@@ -3668,6 +3820,7 @@ function render(time) { // render board
 	if (screen == "controls") {drawcontrols(cw, ch); requestAnimationFrame(render); return;}
 	if (screen == "settings") {drawhub(cw, ch); requestAnimationFrame(render); return;}
 	if (screen == "appearance") {drawappear(cw, ch); requestAnimationFrame(render); return;}
+	if (screen == "audio") {drawaudio(cw, ch); requestAnimationFrame(render); return;}
 	if (screen == "replays") {
 		drawlist(cw, ch, "Replays", [hasReplay() ? "Watch last replay" : "Watch last replay (none saved)", "Export last replay (.4wmr)", "Import replay", "Back"], replayMenuSel);
 		requestAnimationFrame(render); return;
@@ -3680,7 +3833,7 @@ function render(time) { // render board
 	}
 	if (replaySession) advanceReplay(performance.now());
 	else {
-		if (screen == "play") {replayRecordFrame(time); simulateFrame(time);}
+		if (screen == "play" && !(expl && !expl.text)) {replayRecordFrame(time); simulateFrame(time);}
 	}
 	canvas.width = cw;
 	canvas.height = ch;
@@ -3826,7 +3979,7 @@ function render(time) { // render board
 	lastConfT = cn;
 	confettiDraw();
 	ctx.textAlign = "start";
-	if (expl) drawExplain(cw, ch);
+	if (expl) (expl.text ? drawExplain : drawPause)(cw, ch);
 	requestAnimationFrame(render);
 }
       const canvas = document.querySelector("canvas");
@@ -3868,6 +4021,7 @@ function render(time) { // render board
       let full = (1 << bw) - 1;
       let spawnx = Math.floor(bw / 2) - 2;
       const cap = 8;
+      const RATED_MIN_PIECES = 7; // pieces (out of 8) that must be in the bag for a round to be rated
       const spawny = -2; // pieces spawn 2 rows above the playfield
       let over = 0; // time the round ended, 0 while playing
       const width = 10;
@@ -4060,6 +4214,16 @@ function render(time) { // render board
       	ratingDeltaAt = gameNow();
       	saveRating();
       }
+      function menuUnrated() { // why a round started from this menu would not count, or ""
+      	const m = modes[setup.mode].id;
+      	if (m == "online") return "online";
+      	if (m == "solo") return "singleplayer";
+      	if (m == "cvc" || m == "brawl") return "CPUs only";
+      	if (setup.w == 4 && (setup.comboAssist || setup.trainer)) return "assist or trainer on";
+      	if (bagp().length < RATED_MIN_PIECES) return `under ${RATED_MIN_PIECES} pieces in bag`;
+      	if (sdpcArmed && setup.w == 10 && setup.h == 20) return "SDPC loop";
+      	return "";
+      }
       function updateRatingBox() { // top left rank and rating
       	const box = document.getElementById("ratingbox");
       	if (!box) return;
@@ -4100,6 +4264,8 @@ function render(time) { // render board
       		t += ` <span class="delta" style="color:${dc};${A.on ? "" : "animation:none;"}animation-delay:-${Math.min(700, Math.round(dAge))}ms;opacity:${dAge > 7400 ? ((8000 - dAge) / 600).toFixed(2) : 1}">${ratingDelta > 0 ? "+" : ""}${ratingDelta}</span>`;
       	}
       	if (screen == "play" && unrated && p && !p.ai) t += ` <span style="font-size:14px">(unrated)</span>`;
+      	const why = screen == "menu" ? menuUnrated() : "";
+      	if (why) t += ` <span style="font-size:14px">(unrated: ${why})</span>`;
       	if (t != ratingText) {box.innerHTML = t; ratingText = t;}
       }
       loadRating();
@@ -4157,7 +4323,7 @@ let frameId = 0;
       let expl = null; // trainer explanation pause: {at, text} while paused
       const FRAME = 1000 / 60; // one frame in ms
       const SDF_MAX = 100;
-      const reserved = ["r", "m", "Escape", "-", "=", "_", "+", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+      const reserved = ["r", "m", "p", "Escape", "-", "=", "_", "+", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
       const defaultKeys = {left: "ArrowLeft", right: "ArrowRight", soft: "ArrowDown", hard: " ", cw: "ArrowUp", ccw: "z", flip: "a", hold: "c", morph: "x", cpu: "Tab", explain: "j"};
       const keyNames = {left: "Move left", right: "Move right", soft: "Soft drop", hard: "Hard drop", cw: "Rotate CW", ccw: "Rotate CCW", flip: "Rotate 180", hold: "Hold", morph: "Toggle U / UL", cpu: "Switch CPU", explain: "Explain trainer move"};
       const keyOrder = Object.keys(defaultKeys);
@@ -4220,7 +4386,7 @@ let frameId = 0;
       	} catch (e) {}
       }
       loadctl();
-      const SETTINGS_VERSION = 3; // bump when settings change; players are asked to review them
+      const SETTINGS_VERSION = 4; // bump when settings change; players are asked to review them
       let settingsSeen = NaN;
       try {settingsSeen = Number(localStorage.getItem("4wide-settings-ver"));} catch (e) {}
       function settingsStale() { // saved settings version doesn't match the code
@@ -4292,17 +4458,34 @@ let frameId = 0;
       	ctx.textAlign = "start";
       }
       function drawhub(cw, ch) { // settings categories
-      	drawlist(cw, ch, "SETTINGS", ["Controls  >", "Appearance  >", "Back"], hsel, "Up/Down  select     Enter  open     Esc  back");
+      	drawlist(cw, ch, "SETTINGS", ["Controls  >", "Appearance  >", "Audio  >", "Back"], hsel, "Up/Down  select     Enter  open     Esc  back");
       }
       function hubkey(event) { // settings categories input
       	const k = event.key;
-      	if (k == "ArrowUp") hsel = (hsel + 2) % 3;
-      	else if (k == "ArrowDown") hsel = (hsel + 1) % 3;
+      	if (k == "ArrowUp") hsel = (hsel + 3) % 4;
+      	else if (k == "ArrowDown") hsel = (hsel + 1) % 4;
       	else if (k == "Escape") {markSettingsSeen(); screen = "menu";}
       	else if (k == "Enter" || k == " ") {
       		if (hsel == 0) {screen = "controls"; csel = 0; binding = null; bindmsg = "";}
       		else if (hsel == 1) {screen = "appearance"; asel = 0;}
+      		else if (hsel == 2) {screen = "audio"; vsel = 0;}
       		else {markSettingsSeen(); screen = "menu";}
+      	}
+      }
+      let vsel = 0;
+      function drawaudio(cw, ch) { // audio screen
+      	drawlist(cw, ch, "AUDIO", [`Music volume:  < ${volume.music}% >`, `SFX volume:  < ${volume.sfx}% >`, "Back"], vsel, "Up/Down  select     Left/Right  change (Shift: ±1%)     Esc  back");
+      }
+      function audiokey(event) { // audio screen input
+      	const k = event.key;
+      	if (k == "ArrowUp") vsel = (vsel + 2) % 3;
+      	else if (k == "ArrowDown") vsel = (vsel + 1) % 3;
+      	else if (k == "Escape") screen = "settings";
+      	else if (vsel == 2) {if (k == "Enter" || k == " ") screen = "settings";}
+      	else if (k == "ArrowLeft" || k == "ArrowRight") {
+      		const key = vsel == 0 ? "music" : "sfx";
+      		setVolume(key, volume[key] + (k == "ArrowLeft" ? -1 : 1) * (event.shiftKey ? 1 : 10));
+      		if (key == "sfx") sound("Aplace"); // preview the new level
       	}
       }
       function drawappear(cw, ch) { // appearance screen
@@ -4989,6 +5172,7 @@ let frameId = 0;
 	event.preventDefault();
 	if (event.repeat) return;
 	pres[event.key] = true;
+	if (!event.isReplayEvent) konami(event.key);
 	const step = event.key == "-" ? -0.1 : event.key == "=" ? 0.1 : event.key == "_" ? -1 : event.key == "+" ? 1 : 0;
 	if (screen == "replays") {
 		if (event.key == "Escape") {screen = "menu"; return;}
@@ -5055,6 +5239,7 @@ let frameId = 0;
 	}
 	if (screen == "settings") {hubkey(event); return;}
 	if (screen == "appearance") {appkey(event); return;}
+	if (screen == "audio") {audiokey(event); return;}
 	if (screen == "controls") {ctlkey(event); return;}
 	if (over && modes[setup.mode].id == "solo" && setup.solo == "winstreak" && p.dead && event.key != "m" && event.key != "M" && event.key != "Escape") return;
 	if (event.key == "r" || event.key == "R") {
@@ -5069,7 +5254,11 @@ let frameId = 0;
 		replayPlayback = null;
 		screen = "menu";
 		return;
+	} else if (norm(event.key) == "p" && !actionof(event.key)) {
+		togglePause();
+		return;
 	} else if (actionof(event.key) == "explain") {
+		if (expl && !expl.text) return;
 		replayEvent("down", event.key, event.shiftKey);
 		toggleExplain();
 		return;
