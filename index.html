@@ -320,19 +320,76 @@
           if (handling.sdf == "inf") handling.sdf = Infinity;
         }
       }
-      function persistReplay(data) {
-        const snapshot = JSON.stringify(data);
+      // every finished game is kept in IndexedDB: "meta" holds the list entries, "data" the .4wmr bodies
+      const REPLAY_DB = "4wide-replays";
+      const replayMemory = new Map(); // fallback when the browser refuses to store: kept until the page closes
+      let replayDbPromise = null;
+      function replayDb() {
+        if (!replayDbPromise) replayDbPromise = new Promise((resolve, reject) => {
+          const req = indexedDB.open(REPLAY_DB, 1);
+          req.onupgradeneeded = () => {req.result.createObjectStore("meta", {keyPath: "uid"}); req.result.createObjectStore("data");};
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        }).catch(e => {replayDbPromise = null; throw e;});
+        return replayDbPromise;
+      }
+      function replayTx(mode, work) { // run work(meta, data) in one transaction; resolves with its request's result
+        return replayDb().then(db => new Promise((resolve, reject) => {
+          const tx = db.transaction(["meta", "data"], mode);
+          const out = work(tx.objectStore("meta"), tx.objectStore("data"));
+          tx.oncomplete = () => resolve(out && out.result);
+          tx.onerror = tx.onabort = () => reject(tx.error);
+        }));
+      }
+      function replayMeta(data) { // the list entry for a replay
+        const matches = replayMatchList(data);
+        const info = data.summary || {};
+        const mode = modes[matches[0].setup.mode];
+        return {
+          uid: data.uid, date: Number(data.date) || Date.now(),
+          kind: String(info.kind || (data.kind == "series" ? "winstreak" : "other")),
+          title: String(info.title || `Imported: ${mode ? mode.name : "replay"}`).slice(0, 90),
+          duration: matches.reduce((a, m) => a + (Number(m.duration) || 0), 0),
+          matches: matches.length, fav: false, size: 0
+        };
+      }
+      function persistReplay(data) { // add to the library (a winstreak keeps updating its own entry)
+        data.uid = String(data.uid || `${Date.now().toString(36)}-${Math.floor(nativeRandom() * 1e9).toString(36)}`);
+        const meta = replayMeta(data);
+        const snapshot = JSON.stringify({format: "4WMR", version: 2, replay: data});
         replaySaveQueue = replaySaveQueue.then(async () => {
+          let body = snapshot; // plain JSON if the compression codec cannot be loaded
+          try {body = (await replayZstd()).compress(new TextEncoder().encode(snapshot), 9).slice();} catch (e) {}
+          meta.size = body.length;
           try {
-            const zstd = await replayZstd();
-            const packed = zstd.compress(new TextEncoder().encode(snapshot), 9);
-            localStorage.setItem(REPLAY_KEY, "4WMRZ:" + bytesToBase64(packed));
+            await replayTx("readwrite", (m, d) => {
+              const old = m.get(meta.uid);
+              old.onsuccess = () => {if (old.result) meta.fav = old.result.fav; m.put(meta); d.put(body, meta.uid);};
+            });
+            replayMemory.delete(meta.uid);
           } catch (e) {
-            // Keep the replay usable when the optional CDN/WASM codec is unavailable.
-            try {localStorage.setItem(REPLAY_KEY, JSON.stringify({format:"4WMR", version:2, replay:JSON.parse(snapshot)}));} catch (e2) {}
+            replayMemory.set(meta.uid, {meta: meta, body: body});
+            netToast("Replay could not be stored. Export it before closing the page.");
           }
-        });
+          if (screen == "replays") await refreshLibrary();
+        }).catch(() => {});
         return replaySaveQueue;
+      }
+      function replaySummary(winstreak) { // what the library shows about the round that just ended
+        const win = gs.find(g => !g.dead);
+        if (winstreak) return {kind: "winstreak", title: p.dead ? "Winstreak, ended in a loss" : `Winstreak at ${run.wins}`};
+        const mode = modes[setup.mode];
+        if (mode.id == "solo") {
+          const type = run ? run.type : "normal";
+          let result = `survived ${clock(runTime())}`;
+          if (type == "sprint") result = run.done ? clock(runTime()) : `${p.lines}/${run.goal} lines`;
+          if (type == "cheese") result = run.done ? clock(runTime()) : `${rowsLeft()} rows left`;
+          if (type == "attack") result = `${p.sent} sent`;
+          return {kind: "solo", title: `${type[0].toUpperCase() + type.slice(1)}: ${result}`};
+        }
+        const name = tour ? `Tournament round ${tour.round}` : mode.name;
+        if (p.ai) return {kind: "watch", title: `${name}: ${win ? win.name + " won" : "draw"}`};
+        return {kind: "versus", title: `${name}: ${!win ? "draw" : win === p ? "win" : "loss"}, ${p.sent} sent`};
       }
       function saveReplay(winstreak=false) {
         if (!replayRecording || replayPlayback) return;
@@ -340,10 +397,14 @@
         rec.duration = Math.max(0, gameNow() - rec.at);
         rec.endedAt = gameNow();
         replayRecording = null;
+        rec.date = Date.now();
+        rec.summary = replaySummary(winstreak);
         if (winstreak) {
           if (!replaySeriesRecording) replaySeriesRecording = {version:2, kind:"series", gap:2500, matches:[]};
           if (replaySeriesRecording.matches.length) replaySeriesRecording.matches[replaySeriesRecording.matches.length - 1].gapAfter = 2500;
           replaySeriesRecording.matches.push(rec);
+          replaySeriesRecording.date = rec.date;
+          replaySeriesRecording.summary = rec.summary;
           replaySeriesRecording.complete = !(run && run.wins > 0 && !p.dead);
           persistReplay(replaySeriesRecording);
           if (replaySeriesRecording.complete) replaySeriesRecording = null;
@@ -371,8 +432,11 @@
         try {
           await replaySaveQueue;
           const data = await replayDataFromFile(file);
+          data.date = data.date || Date.now();
           await persistReplay(data);
-          replayMenuSel = 0;
+          libFilter = 0;
+          await refreshLibrary();
+          libSel = Math.max(0, libShown().findIndex(m => m.uid == data.uid));
           netToast("Replay imported!");
         } catch (e) {netToast("That .4wmr file is invalid or could not be decompressed.");}
       }
@@ -383,36 +447,136 @@
         input.onchange = () => {if (input.files && input.files[0]) readReplayFile(input.files[0]);};
         input.click();
       }
-      async function loadLastReplay() {
-        await replaySaveQueue;
-        const raw = localStorage.getItem(REPLAY_KEY);
-        if (!raw) return null;
-        if (raw.startsWith("4WMRZ:")) {
-          const zstd = await replayZstd();
-          return JSON.parse(new TextDecoder().decode(zstd.decompress(base64ToBytes(raw.slice(6)))));
-        }
-        const wrapped = JSON.parse(raw);
-        return wrapped.format == "4WMR" ? wrapped.replay : wrapped;
+      // ---- library screen ----
+      const LIB_FILTERS = [["all", "All"], ["fav", "Favorites"], ["versus", "Vs CPU"], ["solo", "Singleplayer"], ["winstreak", "Winstreak"], ["watch", "CPU only"]];
+      let libItems = [], libSel = 0, libFilter = 0, libTop = 0, libDelete = null, libQuota = 0, libBusy = false;
+      async function refreshLibrary() {
+        let list = [];
+        try {list = await replayTx("readonly", m => m.getAll()) || [];} catch (e) {}
+        const keep = libShown()[libSel]?.uid;
+        libItems = list.filter(m => !replayMemory.has(m.uid)).concat([...replayMemory.values()].map(v => v.meta)).sort((a, b) => b.date - a.date);
+        const at = libShown().findIndex(m => m.uid == keep);
+        libSel = at >= 0 ? at : Math.max(0, Math.min(libSel, libShown().length - 1));
+        try {libQuota = (await navigator.storage.estimate()).quota || 0;} catch (e) {}
       }
-      async function exportReplay() {
+      function libShown() {
+        const f = LIB_FILTERS[libFilter][0];
+        return libItems.filter(m => f == "all" || (f == "fav" ? m.fav : m.kind == f));
+      }
+      function openLibrary() {
+        screen = "replays";
+        libSel = libTop = 0;
+        libDelete = null;
+        try {navigator.storage.persist().catch(() => {});} catch (e) {} // ask the browser not to clear the library
+        replaySaveQueue.then(refreshLibrary);
+      }
+      async function replayBody(uid) {
+        if (replayMemory.has(uid)) return replayMemory.get(uid).body;
+        return replayTx("readonly", (m, d) => d.get(uid));
+      }
+      async function watchReplay(uid) {
+        if (libBusy) return;
+        libBusy = true;
+        try {await playReplay(await replayDataFromFile(new Blob([await replayBody(uid)])));}
+        catch (e) {netToast("That replay could not be opened. Check your connection and try again.");}
+        libBusy = false;
+      }
+      async function exportReplay(meta) {
         try {
-          const data = await loadLastReplay();
-          if (!data) return;
-          const body = {format:"4WMR", version:2, replay:data};
-          let blob;
-          try {
-            const zstd = await replayZstd();
-            const packed = zstd.compress(new TextEncoder().encode(JSON.stringify(body)), 9);
-            blob = new Blob([packed], {type:"application/zstd"});
-          } catch (e) {
-            // The JSON fallback is still importable if the browser cannot load the WASM codec.
-            blob = new Blob([JSON.stringify(body)], {type:"application/json"});
-          }
-          const url = URL.createObjectURL(blob);
+          const url = URL.createObjectURL(new Blob([await replayBody(meta.uid)]));
           const a = document.createElement("a");
-          a.href = url; a.download = "replay.4wmr"; a.click();
+          a.href = url; a.download = `replay-${new Date(meta.date).toISOString().slice(0, 10)}-${meta.uid.slice(-4)}.4wmr`; a.click();
           setTimeout(() => URL.revokeObjectURL(url), 1000);
-        } catch (e) {netToast("Zstandard compression could not be loaded. Check your connection and try again.");}
+        } catch (e) {netToast("That replay could not be exported.");}
+      }
+      async function favoriteReplay(meta) {
+        meta.fav = !meta.fav;
+        if (!replayMemory.has(meta.uid)) try {await replayTx("readwrite", m => m.put(meta));} catch (e) {meta.fav = !meta.fav;}
+      }
+      async function deleteReplay(meta) {
+        try {
+          replayMemory.delete(meta.uid);
+          await replayTx("readwrite", (m, d) => {m.delete(meta.uid); d.delete(meta.uid);});
+        } catch (e) {netToast("That replay could not be deleted.");}
+        await refreshLibrary();
+      }
+      function libkey(event) {
+        const k = event.key, list = libShown(), meta = list[libSel];
+        const move = d => {libSel = Math.max(0, Math.min(list.length - 1, libSel + d));};
+        const confirming = libDelete;
+        libDelete = null;
+        if (k == "Escape") screen = "menu";
+        else if (k == "ArrowUp") move(-1);
+        else if (k == "ArrowDown") move(1);
+        else if (k == "PageUp") move(-10);
+        else if (k == "PageDown") move(10);
+        else if (k == "Home") move(-list.length);
+        else if (k == "End") move(list.length);
+        else if (k == "ArrowLeft" || k == "ArrowRight") {libFilter = (libFilter + (k == "ArrowLeft" ? -1 : 1) + LIB_FILTERS.length) % LIB_FILTERS.length; libSel = libTop = 0;}
+        else if (norm(k) == "i") importReplay();
+        else if (!meta) return;
+        else if (k == "Enter" || k == " ") watchReplay(meta.uid);
+        else if (norm(k) == "e") exportReplay(meta);
+        else if (norm(k) == "f") favoriteReplay(meta);
+        else if (k == "Delete" || k == "Backspace") {
+          if (confirming == meta.uid) deleteReplay(meta);
+          else libDelete = meta.uid;
+        }
+      }
+      function fileSize(n) {return n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.ceil(n / 1e3)} KB`;}
+      function drawLibrary(cw, ch) {
+        canvas.width = cw;
+        canvas.height = ch;
+        ctx.fillStyle = "#120038";
+        ctx.fillRect(0, 0, cw, ch);
+        ctx.textAlign = "center";
+        ctx.fillStyle = "#bdb7ff";
+        ctx.font = "bold 48px Kanchenjunga";
+        ctx.fillText("REPLAYS", cw / 2, 70);
+        ctx.font = "bold 18px Kanchenjunga";
+        ctx.fillText(`<  ${LIB_FILTERS[libFilter][1]}  >`, cw / 2, 104);
+        const list = libShown();
+        const gap = 32, top = 146;
+        const rows = Math.max(1, Math.floor((ch - top - 80) / gap));
+        libTop = Math.max(0, Math.min(libTop, libSel, list.length - rows));
+        if (libSel >= libTop + rows) libTop = libSel - rows + 1;
+        const w = Math.min(900, cw - 24), x = (cw - w) / 2;
+        ctx.font = "bold 17px Kanchenjunga";
+        if (!list.length) ctx.fillText(libItems.length ? "Nothing in this filter" : "Finish a game and it shows up here", cw / 2, top);
+        list.slice(libTop, libTop + rows).forEach((m, i) => {
+          const y = top + i * gap, on = libTop + i == libSel;
+          if (on) {ctx.fillStyle = "#2a0a6b"; ctx.fillRect(x, y - 21, w, 30);}
+          const date = new Date(m.date);
+          ctx.textAlign = "left";
+          ctx.fillStyle = m.fav ? "#ffe21f" : on ? "#ffffff" : "#bdb7ff";
+          ctx.fillText(`${m.fav ? "\u2605" : "\u2606"}  ${date.toLocaleDateString()} ${date.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"})}`, x + 10, y, w * 0.28);
+          ctx.fillStyle = on ? "#ffffff" : "#bdb7ff";
+          ctx.fillText(libDelete == m.uid ? "Press Delete again to remove this replay" : m.title, x + w * 0.31, y, w * 0.45);
+          ctx.textAlign = "right";
+          ctx.fillText(`${m.matches > 1 ? m.matches + " matches  " : ""}${formatReplayTime(m.duration)}  ${fileSize(m.size)}`, x + w - 10, y, w * 0.22);
+        });
+        ctx.textAlign = "center";
+        ctx.fillStyle = "#bdb7ff";
+        ctx.font = "14px Kanchenjunga";
+        const used = libItems.reduce((a, m) => a + m.size, 0);
+        ctx.fillText(`${libItems.length} saved, ${fileSize(used)}${libQuota ? ` (browser allows about ${fileSize(libQuota)})` : ""}`, cw / 2, ch - 56);
+        ctx.fillText("Enter  watch     F  favorite     E  export     I  import     Delete  remove", cw / 2, ch - 34, cw - 20);
+        ctx.fillText("Up/Down  select     Left/Right  filter     Esc  back", cw / 2, ch - 14, cw - 20);
+        ctx.textAlign = "start";
+      }
+      async function migrateLastReplay() { // the single replay kept in localStorage by older versions
+        try {
+          const raw = localStorage.getItem(REPLAY_KEY);
+          if (!raw) return;
+          let data;
+          if (raw.startsWith("4WMRZ:")) data = JSON.parse(new TextDecoder().decode((await replayZstd()).decompress(base64ToBytes(raw.slice(6)))));
+          else data = JSON.parse(raw);
+          if (data.format == "4WMR") data = data.replay;
+          data.uid = "legacy";
+          data.summary = {kind: data.kind == "series" ? "winstreak" : "other", title: "Saved before the library"};
+          await persistReplay(data);
+          if (!replayMemory.has("legacy")) localStorage.removeItem(REPLAY_KEY); // only once it is safely stored
+        } catch (e) {}
       }
       function replayMatchList(data) {
         return data && data.kind == "series" && Array.isArray(data.matches) ? data.matches : [data];
@@ -468,7 +632,7 @@
       }
       async function playReplay(dataOverride=null) {
         try {
-          const data = dataOverride || await loadLastReplay();
+          const data = dataOverride;
           if (!data) return;
           const timeline = replayTimeline(data);
           if (!timeline.matches.length || timeline.matches.some(m => !m || !m.setup || !Array.isArray(m.events) || !Array.isArray(m.random))) return;
@@ -601,7 +765,6 @@
         replaySimNow = s.simBase + s.position;
         updateReplayControls();
       }
-      let replayMenuSel = 0;
       let b2bFlights = [];
 let lightningFlights = [];
       async function load(name, file) { // load sound
@@ -951,6 +1114,7 @@ function konami(key) { // watch for the code; works in the menu or during an off
 function setgames(defs, soloType) { // create the boards for a round
 	stopBolts();
 	defs = defs.map(d => ({...d, sdpc: sdpcWanted(d)})); // decided once, so the replay records the same answer
+	if (NET.match) replayRecording = null; // online rounds are not recorded
 	if (!replayPlayback && !NET.match) {
 		if (replaySeriesRecording && replaySeriesRecording.matches.length) {
 			const previous = replaySeriesRecording.matches[replaySeriesRecording.matches.length - 1];
@@ -995,6 +1159,7 @@ function setgames(defs, soloType) { // create the boards for a round
 	surgeHits = [];
 	expl = null;
 	celebrateFor = 0;
+	roundNotes = [];
 	unrated = bw == 4 && (setup.comboAssist || setup.trainer);
 	if (bagp().length < RATED_MIN_PIECES) unrated = true; // small bags are too easy to farm rating with
 	if (NET.match) unrated = true; // online rounds never change your CPU rating
@@ -1153,6 +1318,11 @@ function drawRunStat(cx, y, u) { // what this mode is judged on, with its progre
 	ctx.font = `bold ${Math.round(15 * u)}px Kanchenjunga, sans-serif`;
 	ctx.fillStyle = "#bdb7ff";
 	ctx.fillText(small, cx, y + 20 * u);
+	const best = recordsCount(p) ? records[recordKey(run.type)] : undefined;
+	if (best !== undefined) {
+		ctx.fillStyle = "#ffe21f";
+		ctx.fillText(`best ${run.type == "attack" || run.type == "winstreak" ? best : clock(best)}`, cx, y + 38 * u);
+	}
 	ctx.restore();
 }
 function runMsg(sub) { // end of round message for a challenge
@@ -1160,7 +1330,7 @@ function runMsg(sub) { // end of round message for a challenge
 	if (run.type == "sprint") return dead ? ["GAME OVER", `${p.lines} of ${run.goal} lines   ${sub}`] : ["SPRINT COMPLETE", `time ${clock(runTime())}   ${sub}`];
 	if (run.type == "cheese") return dead ? ["GAME OVER", `${rowsLeft()} of ${run.goal} rows left   ${sub}`] : ["CHEESE CLEARED", `time ${clock(runTime())}   ${sub}`];
 	if (run.type == "attack") return [dead ? "GAME OVER" : "TIME!", `${p.sent} lines sent   ${sub}`];
-	if (run.type == "winstreak") return [run.wins ? `WINSTREAK ${run.wins}` : "WINSTREAK OVER", run.wins ? "next match starting soon  (R: now)" : "press M for the menu"];
+	if (run.type == "winstreak") return [run.wins ? `WINSTREAK ${run.wins}` : "WINSTREAK OVER", run.wins ? "next match starting soon  (Space: now)" : "Space: start a new streak   M: menu"];
 	return ["GAME OVER", `you survived ${clock(runTime())}   ${sub}`];
 }
 // ---- lightning strikes ----
@@ -1497,7 +1667,6 @@ function setlevel(cfg, i) { // set ai level
       function bump(cfg, d) { // set ai pps
       	cfg.pps = Math.min(20, Math.max(0.1, Math.round((cfg.pps + d) * 10) / 10));
       }
-      function hasReplay() {try {return !!localStorage.getItem(REPLAY_KEY);} catch (e) {return false;}}
       function rows() { // menu rows
 	const m = modes[setup.mode];
 	const rs = [{type: "mode"}];
@@ -1519,7 +1688,7 @@ function setlevel(cfg, i) { // set ai level
 			rs.push({type: "randomize"});
 		}
 	}
-	rs.push({type: "replay"});
+	rs.push({type: "replay"}, {type: "titles"});
 	rs.push({type: "multiplier"}, {type: "width"}, {type: "height"}, {type: "spin"}, ...(setup.w == 4 && m.id != "online" ? [{type: "assist"}, {type: "trainer"}] : []), {type: "boards"}, {type: "pieces"}, {type: "controls"}, {type: "start"});
 	return rs;
 }
@@ -1633,6 +1802,7 @@ function setlevel(cfg, i) { // set ai level
       	g.lines += lines;
       	burst(g, gone, lines);
       	g.combo += 1;
+      	comboCallout(g);
       	let b2bBonus = 0;
       if (spin || lines >= 4) {
       	g.b2b += 1;
@@ -1648,6 +1818,7 @@ function setlevel(cfg, i) { // set ai level
       const totalAttack = c + b2bBonus;
       g.surge += totalAttack;
       g.sent += totalAttack;
+      	gainXp(g, lines * 10 + Math.min(g.combo, 50) * 2 + Math.min(totalAttack, 200));
       	if (g.bolt && g.sent - g.bolt.base >= g.bolt.need) passBolt(g);
       const pitch = 2 ** (Math.min(g.combo - 2, 24) / 24);
       if (g.combo > 1) sound("Acombo", pitch, ctx2.currentTime, g.vol);
@@ -3198,6 +3369,9 @@ function place(g) { // place down piece
 		const mw = 6 * u * (1 + 0.9 * spike(now - g.inAt, 60, 420)); // the meter fattens when garbage arrives
 		ctx.fillRect(g.left - 2 * u - mw, g.top + brh - g.dispIn * g.size, mw, g.dispIn * g.size);
 		drawfx(g);
+		drawDanger(g, now);
+		drawCallout(g, now);
+		drawCallout(g, now, "levelCallout", 0.32);
 		if (fire >= 5) drawStreakStar(g.left + brw / 2, Math.max(g.size, g.top - g.size * 0.8), g.size * 0.75, fire, now);
 	}
 	ctx.restore();
@@ -3319,6 +3493,7 @@ function place(g) { // place down piece
 	ctx.fillStyle = "#120038";
 	ctx.fillRect(0, 0, cw, ch);
 	const rs = rows();
+	sel = Math.min(sel, rs.length - 1);
 	const m = modes[setup.mode];
 	ctx.textAlign = "center";
 	ctx.fillStyle = "#bdb7ff";
@@ -3340,6 +3515,7 @@ function place(g) { // place down piece
 		else if (row.type == "cheese") text = `Garbage rows:  < ${cheeseRows()} >`;
 		else if (row.type == "multiplier") text = `Garbage multiplier:  < ${setup.garbageMultiplier.toFixed(1)}x >`;
 		else if (row.type == "replay") text = "Replays  >";
+		else if (row.type == "titles") text = `Level ${levelOf(profile.xp)}: ${myTitle()}  >`;
 		else if (row.type == "count") text = `${m.label}:  < ${setup.counts[m.id]} >`;
 		else if (row.type == "target") text = `Garbage target:  < ${setup.target == "even" ? "evenly spread" : "highest stack"} >`;
 		else if (row.type == "cpu") text = `CPU ${row.cpu + 1}:  < ${levels[cfg.level].name} >  ${cfg.pps.toFixed(1)} PPS`;
@@ -3476,10 +3652,10 @@ function place(g) { // place down piece
 }
 function overmsg(win) { // end of round message
 	const m = modes[setup.mode];
-	const sub = "press R to restart or M for the menu";
+	const sub = "Space: one more!   M: menu";
 	if (NET.match) return netOver(win);
 	if (tour) {
-		if (tour.champ) return [tour.champ.human ? "YOU WIN THE TOURNAMENT" : `${tour.champ.name} (${levels[tour.champ.cfg.level].name}) WINS THE TOURNAMENT`, "press R for a new tournament or M for the menu"];
+		if (tour.champ) return [tour.champ.human ? "YOU WIN THE TOURNAMENT" : `${tour.champ.name} (${levels[tour.champ.cfg.level].name}) WINS THE TOURNAMENT`, "Space: new tournament   M: menu"];
 		if (!p.ai && win) return [win == p ? "YOU ADVANCE" : "YOU ARE ELIMINATED", win == p ? "next match starting soon  (Space: now)" : "the tournament goes on  (Space: continue)"];
 		return [win ? `${win.name} ADVANCES` : "DRAW - REMATCH", "next match starting soon  (Space: now)"];
 	}
@@ -3782,6 +3958,8 @@ function simulateFrame(time) {
 			over = gameNow();
 			stopMusic();
 			if (alive.length == 1) alive[0].place = 1;
+			const oldRating = rating;
+			const streakBefore = run && run.type == "winstreak" ? run.wins : 0;
 			rateRound();
 			const lose = p.ai ? alive.length == 0 : p.dead;
 			if (run && run.type == "winstreak" && p.dead) {
@@ -3804,6 +3982,7 @@ function simulateFrame(time) {
 			const killKey = killPrep(killName, semi);
 			sound(killKey, 2 ** (semi / 12), ctx2.currentTime, 2);
 			}
+			finishRound(oldRating, streakBefore);
 			if (!replayPlayback) saveReplay(!!(run && run.type == "winstreak"));
 			else replayPlayback.done = true;
 			if (tour) tourFinish();
@@ -3821,13 +4000,15 @@ function render(time) { // render board
 	if (screen == "settings") {drawhub(cw, ch); requestAnimationFrame(render); return;}
 	if (screen == "appearance") {drawappear(cw, ch); requestAnimationFrame(render); return;}
 	if (screen == "audio") {drawaudio(cw, ch); requestAnimationFrame(render); return;}
+	if (screen == "titles") {drawtitles(cw, ch); requestAnimationFrame(render); return;}
 	if (screen == "replays") {
-		drawlist(cw, ch, "Replays", [hasReplay() ? "Watch last replay" : "Watch last replay (none saved)", "Export last replay (.4wmr)", "Import replay", "Back"], replayMenuSel);
+		drawLibrary(cw, ch);
 		requestAnimationFrame(render); return;
 	}
 	if (screen == "menu") {
 		drawmenu(cw, ch);
 		drawReminder(cw, 28);
+		drawDaily(cw, 52);
 		requestAnimationFrame(render);
 		return;
 	}
@@ -3940,6 +4121,14 @@ function render(time) { // render board
 		ctx.globalAlpha = A.on ? easeOutCubic(ot * A.speed / 0.25) : 1;
 		ctx.fillText(title, 0, 0);
 		ctx.restore();
+		if (ot > 0.3) {
+			ctx.font = "bold 20px Kanchenjunga";
+			roundNotes.forEach((n, i) => {
+				ctx.fillStyle = n.color;
+				ctx.fillText(n.text, cw / 2, ch / 2 - 68 - (roundNotes.length - 1 - i) * 26, cw - 30);
+			});
+			ctx.fillStyle = "#bdb7ff";
+		}
 		const cel = tour && tour.champ ? !!tour.champ.human : !!win && (p.ai || win === p);
 		if (cel) { // confetti in the title's color
 			if (celebrateFor !== over) {
@@ -4155,8 +4344,7 @@ function render(time) { // render board
       		localStorage.setItem("4wide-rating", JSON.stringify({rating: Math.round(rating * 10) / 10, games: ratedGames}));
       	} catch (e) {}
       }
-      function rankOf(r) { // rank letter for a rating
-		const ranks = {
+      const RANKS = {
 			"F": 0,
 			"D-": 50,
 			"D": 100,
@@ -4178,9 +4366,17 @@ function render(time) { // render board
 			"X": 4000,
 			"X+": 4500
 		};
+      function rankOf(r) { // rank letter for a rating
       	let k = "F";
-      	for (let [rank, rating] of Object.entries(ranks)) if (r >= rating) k = rank;
+      	for (let [rank, rating] of Object.entries(RANKS)) if (r >= rating) k = rank;
       	return k;
+      }
+      function nextRank(r) { // the rank above r, how far away it is, and progress toward it
+      	const list = Object.entries(RANKS);
+      	const i = list.findIndex(([, at]) => at > r);
+      	if (i < 0) return null;
+      	const [name, at] = list[i], from = list[i - 1][1];
+      	return {name: name, need: Math.ceil(at - r), done: (r - from) / (at - from)};
       }
       function cpuRating(cfg) { // a cpu's rating: its level, nudged by a custom speed
       	const ratio = cfg.pps / levels[cfg.level].pps;
@@ -4266,6 +4462,9 @@ function render(time) { // render board
       	if (screen == "play" && unrated && p && !p.ai) t += ` <span style="font-size:14px">(unrated)</span>`;
       	const why = screen == "menu" ? menuUnrated() : "";
       	if (why) t += ` <span style="font-size:14px">(unrated: ${why})</span>`;
+      	const next = screen == "menu" || (screen == "play" && over) ? nextRank(Math.round(shownRating)) : null; // hidden mid-round
+      	if (screen == "menu" || (screen == "play" && over)) t += `<div style="font-size:14px;color:#ff9d2e">Lv ${levelOf(profile.xp)} ${myTitle()}</div>`;
+      	if (next) t += `<div style="width:130px;height:5px;margin-top:3px;background:#2a0a6b;border-radius:3px"><div style="width:${Math.round(next.done * 100)}%;height:100%;background:#ffe21f;border-radius:3px"></div></div><div style="font-size:13px">${next.need} to ${next.name}</div>`;
       	if (t != ratingText) {box.innerHTML = t; ratingText = t;}
       }
       loadRating();
@@ -4312,7 +4511,7 @@ let tour = null; // tournament state
 let thinkFrame = -1;
 let frameId = 0;
       let screen = "menu";
-      let sel = 0;
+      let sel = 99; // clamped to the last row (Start), so Enter plays right away
       let bagc = 0;
       let p; let ai; let tuned;
       let view = null; // board shown large (you, or whoever you're watching)
@@ -4646,6 +4845,216 @@ let frameId = 0;
       		else if (row.type == "back") screen = "settings";
       	}
       }
+      // ================= REASONS TO PLAY ONE MORE =================
+      const RECORDS_KEY = "4wide-records";
+      const DAILY_KEY = "4wide-daily";
+      const RESTART_DELAY = 800; // ms after a round before Space restarts, so mashing hard drop can't skip the results
+      let records = {}, daily = {day: "", streak: 0, today: 0};
+      try {records = JSON.parse(localStorage.getItem(RECORDS_KEY)) || {};} catch (e) {}
+      try {daily = {...daily, ...JSON.parse(localStorage.getItem(DAILY_KEY))};} catch (e) {}
+      let roundNotes = []; // short lines shown above the end of round title
+      let winRow = 0; // wins in a row against cpus, this visit only
+      function dayName(ago=0) {const d = new Date(); d.setDate(d.getDate() - ago); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;}
+      function countRound() { // daily streak and rounds played today
+      	const today = dayName();
+      	if (daily.day != today) daily = {day: today, streak: daily.day == dayName(1) ? daily.streak + 1 : 1, today: 0};
+      	daily.today += 1;
+      	try {localStorage.setItem(DAILY_KEY, JSON.stringify(daily));} catch (e) {}
+      }
+      function drawDaily(cw, y) { // menu, top right
+      	if (!daily.day || (daily.day != dayName() && daily.day != dayName(1))) return;
+      	const text = daily.day == dayName() ? `Day ${daily.streak} streak   ${daily.today} played today` : `Play today to make it a ${daily.streak + 1} day streak`;
+      	ctx.save();
+      	ctx.textAlign = "right";
+      	ctx.font = "bold 16px Kanchenjunga";
+      	ctx.fillStyle = "#ff9d2e";
+      	ctx.fillText(text, cw - 14, y);
+      	ctx.restore();
+      }
+      function recordKey(type) { // records are only compared between rounds with the same settings
+      	const extra = type == "cheese" ? `|${cheeseRows()}` : "";
+      	return `${type}|${bw}x${bh}|${setup.spinall ? "spin" : ""}|${setup.garbageMultiplier}|${bagp().join("")}${extra}`;
+      }
+      function recordsCount(g) { // real, unassisted rounds only
+      	return !!g && !g.ai && !replayPlayback && !NET.match && !g.sdpc && !(bw == 4 && (setup.comboAssist || setup.trainer)) && !(run && run.tampered);
+      }
+      function saveRecord(key, value) {
+      	records[key] = value;
+      	try {localStorage.setItem(RECORDS_KEY, JSON.stringify(records));} catch (e) {}
+      }
+      function note(text, color="#ffe21f") {roundNotes.push({text: text, color: color});}
+      function compareRecord(type, value, lower, show) { // save a new personal best, or say how close it was
+      	const key = recordKey(type);
+      	const best = records[key];
+      	if (best === undefined) {saveRecord(key, value); note(`First record set: ${show(value)}`); return;}
+      	if (lower ? value < best : value > best) {
+      		saveRecord(key, value);
+      		note(`NEW PERSONAL BEST: ${show(value)}  (was ${show(best)})`, "#66ff88");
+      		confettiAt(window.innerWidth / 2, window.innerHeight / 2, "#66ff88", 90, {speed: 850, spread: Math.PI * 1.4, size: 8});
+      		return;
+      	}
+      	const gap = Math.abs(value - best);
+      	const close = gap <= best * 0.1;
+      	const by = type == "sprint" || type == "cheese" || type == "lightning" || type == "normal" ? `${(gap / 1000).toFixed(2)}s` : `${gap}`;
+      	note(gap == 0 ? `Tied your best: ${show(best)}` : close ? `SO CLOSE! ${by} off your best of ${show(best)}` : `Personal best: ${show(best)}`);
+      }
+      function finishRound(oldRating, streakBefore) { // runs once, when a real round ends
+      	if (replayPlayback || !p || p.ai) return;
+      	countRound();
+      	const solo = modes[setup.mode].id == "solo";
+      	if (solo && recordsCount(p)) {
+      		const type = run ? run.type : "normal";
+      		const time = Math.max(0, runTime());
+      		if (type == "sprint") {if (run.done) compareRecord(type, time, true, clock); else note(`Just ${Math.max(0, run.goal - p.lines)} lines short. Go again!`);}
+      		else if (type == "cheese") {if (run.done) compareRecord(type, time, true, clock); else note(`Only ${rowsLeft()} rows left. Go again!`);}
+      		else if (type == "attack") {if (run.done) compareRecord(type, p.sent, false, v => `${v} sent`);}
+      		else if (type == "winstreak") {
+      			const best = records[recordKey(type)] || 0;
+      			if (p.dead && streakBefore) note(`Streak of ${streakBefore} ended. Best: ${Math.max(best, streakBefore)}`);
+      			else if (!p.dead && run.wins > best) {saveRecord(recordKey(type), run.wins); note(`NEW BEST STREAK: ${run.wins}`, "#66ff88");}
+      		} else compareRecord(type, time, false, clock);
+      	}
+      	if (!solo && !NET.match) {
+      		const won = !p.dead;
+      		const foes = gs.filter(g => g.ai && !g.dead);
+      		winRow = won ? winRow + 1 : 0;
+      		if (won && winRow > 1) note(`${winRow} wins in a row! Keep it going`, "#ff9d2e");
+      		if (!won && foes.length == 1) {
+      			const room = bh - stackh(foes[0]);
+      			if (room <= bh * 0.35) note(`SO CLOSE! ${foes[0].name} was ${room} rows from topping out`);
+      		}
+      	}
+      	if (rankOf(Math.round(rating)) != rankOf(Math.round(oldRating)) && rating > oldRating) {
+      		note(`RANK UP!  ${rankOf(Math.round(rating))}`, "#66ff88");
+      		confettiAt(window.innerWidth / 2, window.innerHeight / 3, "#ffe21f", 160, {speed: 950, spread: Math.PI * 2, size: 9});
+      	} else if (rating != oldRating) {
+      		const next = nextRank(Math.round(rating));
+      		if (next) note(`${next.need} rating to ${next.name}`, "#bdb7ff");
+      	}
+      	finishXp();
+      }
+      function callout(g, text, color) {g.callout = {text: text, color: color, born: gameNow()};}
+      function comboCallout(g) { // milestones, and passing your own best combo
+      	if (g.ai) return;
+      	if (g.combo > 1 && recordsCount(g)) {
+      		const key = recordKey("combo");
+      		const best = records[key] || 0;
+      		if (g.combo > best) {
+      			saveRecord(key, g.combo);
+      			if (best >= 3 && !g.beatCombo) { // once per round
+      				g.beatCombo = true;
+      				if (g.combo % 10 == 0) g.comboSeen = g.combo;
+      				callout(g, `NEW BEST COMBO ${g.combo}!`, "#66ff88");
+      				confettiAt(g.left + bw * g.size / 2, g.top + bh * g.size * 0.3, "#66ff88", 60, {size: 7});
+      				return;
+      			}
+      		}
+      	}
+      	if (g.combo % 10 == 0 && g.combo > (g.comboSeen || 0)) {
+      		g.comboSeen = g.combo;
+      		callout(g, `COMBO ${g.combo}!`, "#ffe21f");
+      		confettiAt(g.left + bw * g.size / 2, g.top + bh * g.size * 0.3, "#ffe21f", Math.min(80, 15 + g.combo * 2), {size: 6});
+      	}
+      }
+      function drawCallout(g, now, slot="callout", at=0.22) {
+      	const c = g[slot];
+      	if (!c) return;
+      	const t = now - c.born;
+      	if (t > 1100) {g[slot] = null; return;}
+      	const fs = Math.max(14, Math.min(30, g.size * 1.1));
+      	ctx.save();
+      	ctx.translate(g.left + bw * g.size / 2, g.top + bh * g.size * at);
+      	const k = A.on ? easeOutBack(t * A.speed / 250) : 1;
+      	ctx.scale(k, k);
+      	ctx.globalAlpha = t < 700 ? 1 : 1 - (t - 700) / 400;
+      	ctx.textAlign = "center";
+      	ctx.font = `900 ${fs}px Kanchenjunga, sans-serif`;
+      	ctx.lineWidth = fs * 0.22;
+      	ctx.lineJoin = "round";
+      	ctx.strokeStyle = "#1a0050";
+      	ctx.strokeText(c.text, 0, 0);
+      	ctx.fillStyle = c.color;
+      	ctx.fillText(c.text, 0, 0);
+      	ctx.restore();
+      }
+      function drawDanger(g, now) { // red heartbeat around your board when the stack is very high
+      	if (g !== p || g.ai || g.dead || over) return;
+      	const k = clamp01((stackh(g) / bh - 0.72) / 0.2);
+      	if (!k) return;
+      	const beat = A.on ? 0.65 + 0.35 * Math.sin(now / (150 - 60 * k)) : 1;
+      	ctx.save();
+      	ctx.strokeStyle = `rgba(255, 50, 70, ${(k * beat).toFixed(3)})`;
+      	ctx.shadowColor = "#ff2244";
+      	ctx.shadowBlur = g.size * (0.6 + k);
+      	ctx.lineWidth = 3;
+      	ctx.strokeRect(g.left - 1, g.top - 1, bw * g.size + 2, bh * g.size + 2);
+      	ctx.restore();
+      }
+
+      // ---- xp, levels and titles ----
+      const XP_KEY = "4wide-xp";
+      const TITLES = [[1, "Rookie"], [5, "Stacker"], [10, "Combo Cadet"], [20, "Line Breaker"], [30, "Spin Doctor"], [50, "Well Dweller"], [75, "Chain Master"], [100, "Centurion"], [150, "Surge Lord"], [200, "Storm Chaser"], [300, "Four-Wide Fiend"], [500, "Mythic Stacker"], [750, "Eternal"], [1000, "4-WIDE MANIAC"]];
+      let profile = {xp: 0, title: null}; // title: level of the equipped title, null = always the newest
+      try {
+      	const d = JSON.parse(localStorage.getItem(XP_KEY));
+      	if (d && Number.isFinite(d.xp)) profile = {xp: Math.max(0, d.xp), title: d.title || null};
+      } catch (e) {}
+      function saveProfile() {try {localStorage.setItem(XP_KEY, JSON.stringify(profile));} catch (e) {}}
+      const xpAt = level => 50 * (level - 1) ** 2 + 150 * (level - 1); // total xp needed to reach a level
+      const levelOf = xp => Math.floor((Math.sqrt(22500 + 200 * xp) - 150) / 100) + 1;
+      const newestTitle = level => TITLES.filter(t => t[0] <= level).pop();
+      function myTitle() {
+      	const level = levelOf(profile.xp);
+      	return (TITLES.find(t => t[0] == profile.title && t[0] <= level) || newestTitle(level))[1];
+      }
+      function xpCounts(g) { // no xp for CPUs, replays, assisted rounds or tiny bags
+      	return !!g && !g.ai && !replayPlayback && !g.sdpc && !(!NET.match && bw == 4 && (setup.comboAssist || setup.trainer)) && bagp().length >= RATED_MIN_PIECES;
+      }
+      function gainXp(g, n) {
+      	if (!xpCounts(g)) return;
+      	const before = levelOf(profile.xp);
+      	if (g.startLevel === undefined) {g.startLevel = before; g.xpGain = 0;}
+      	profile.xp += n;
+      	g.xpGain += n;
+      	saveProfile();
+      	const after = levelOf(profile.xp);
+      	if (after > before) g.levelCallout = {text: newestTitle(after)[0] > before ? `NEW TITLE: ${newestTitle(after)[1]}` : `LEVEL ${after}!`, color: "#ff9d2e", born: gameNow()};
+      }
+      function finishXp() { // round bonus and the summary lines
+      	const solo = modes[setup.mode].id == "solo";
+      	const cpus = gs.filter(g => g.ai && g.cfg);
+      	if (p.placed >= 10) {
+      		if (solo && run && run.done && run.type != "lightning") gainXp(p, 150);
+      		else if (!p.dead && cpus.some(g => g.dead)) gainXp(p, NET.match ? 150 : 50 + 25 * Math.max(...cpus.map(g => g.cfg.level)));
+      	}
+      	if (!p.xpGain) return;
+      	const level = levelOf(profile.xp);
+      	note(`+${p.xpGain} XP   Level ${level}   ${myTitle()}`, "#ff9d2e");
+      	if (level > p.startLevel) {
+      		const fresh = newestTitle(level);
+      		note(fresh[0] > p.startLevel ? `NEW TITLE UNLOCKED: ${fresh[1]}` : `LEVEL UP!  ${p.startLevel} to ${level}`, "#66ff88");
+      	}
+      }
+      let tsel = 0;
+      function drawtitles(cw, ch) {
+      	const level = levelOf(profile.xp);
+      	const labels = TITLES.map(([at, name]) => `Level ${at}:  ${name}   ${at > level ? `(${(xpAt(at) - profile.xp).toLocaleString()} XP to go)` : name == myTitle() ? "[equipped]" : "unlocked"}`);
+      	drawlist(cw, ch, "TITLES", [...labels, "Back"], tsel, `Level ${level}, ${(xpAt(level + 1) - profile.xp).toLocaleString()} XP to level ${level + 1}     Enter  equip     Esc  back`);
+      }
+      function titlekey(event) {
+      	const k = event.key, n = TITLES.length + 1;
+      	if (k == "ArrowUp") tsel = (tsel + n - 1) % n;
+      	else if (k == "ArrowDown") tsel = (tsel + 1) % n;
+      	else if (k == "Escape") screen = "menu";
+      	else if (k == "Enter" || k == " ") {
+      		if (tsel == TITLES.length) screen = "menu";
+      		else if (TITLES[tsel][0] <= levelOf(profile.xp)) {
+      			profile.title = TITLES[tsel] === newestTitle(levelOf(profile.xp)) ? null : TITLES[tsel][0];
+      			saveProfile();
+      		}
+      	}
+      }
+
       // ================= ONLINE MULTIPLAYER =================
       // Every player simulates their own board. Boards of the other players are mirrored from the snapshots the
       // server relays, and garbage attacks travel as small messages. All players share one seed, so everyone gets
@@ -5152,6 +5561,7 @@ let frameId = 0;
       document.getElementById("replay-exit").addEventListener("click", exitReplay);
       document.getElementById("replay-speed").addEventListener("change", e => setReplaySpeed(e.target.value));
       document.getElementById("replay-progress").addEventListener("change", e => seekReplay(replaySession ? replaySession.total * Number(e.target.value) / 1000 : 0));
+      migrateLastReplay();
       let loop = requestAnimationFrame(render);
       window.onkeydown = (event) => {
 	if (NET.ui) { // the online window is open: let it take the keyboard
@@ -5174,18 +5584,8 @@ let frameId = 0;
 	pres[event.key] = true;
 	if (!event.isReplayEvent) konami(event.key);
 	const step = event.key == "-" ? -0.1 : event.key == "=" ? 0.1 : event.key == "_" ? -1 : event.key == "+" ? 1 : 0;
-	if (screen == "replays") {
-		if (event.key == "Escape") {screen = "menu"; return;}
-		if (event.key == "ArrowUp") replayMenuSel = (replayMenuSel + 3) % 4;
-		else if (event.key == "ArrowDown") replayMenuSel = (replayMenuSel + 1) % 4;
-		else if (event.key == "Enter" || event.key == " ") {
-			if (replayMenuSel == 0 && hasReplay()) playReplay();
-			else if (replayMenuSel == 1 && hasReplay()) exportReplay();
-			else if (replayMenuSel == 2) importReplay();
-			else if (replayMenuSel == 3) screen = "menu";
-		}
-		return;
-	}
+	if (screen == "replays") {libkey(event); return;}
+	if (screen == "titles") {titlekey(event); return;}
 	if (screen == "menu") {
 		const rs = rows();
 		sel = Math.min(sel, rs.length - 1);
@@ -5229,7 +5629,9 @@ let frameId = 0;
 			bagc = names.indexOf(key.toUpperCase());
 			bagt(bagc);
 		} else if (row.type == "replay" && (key == "Enter" || key == " ")) {
-			screen = "replays"; replayMenuSel = 0;
+			openLibrary();
+		} else if (row.type == "titles" && (key == "Enter" || key == " ")) {
+			screen = "titles"; tsel = 0;
 		} else if (row.type == "controls" && (key == "Enter" || key == " ")) {
 			screen = "settings"; hsel = 0;
 		} else if (key == "Enter" || key == " ") {
@@ -5241,8 +5643,13 @@ let frameId = 0;
 	if (screen == "appearance") {appkey(event); return;}
 	if (screen == "audio") {audiokey(event); return;}
 	if (screen == "controls") {ctlkey(event); return;}
-	if (over && modes[setup.mode].id == "solo" && setup.solo == "winstreak" && p.dead && event.key != "m" && event.key != "M" && event.key != "Escape") return;
-	if (event.key == "r" || event.key == "R") {
+	const again = event.key == " " || event.key == "Enter" || actionof(event.key) == "hard";
+	if (over && modes[setup.mode].id == "solo" && setup.solo == "winstreak" && p.dead && !["m", "M", "Escape"].includes(event.key)) {
+		if (!(again || event.key == "r" || event.key == "R") || gameNow() - over < RESTART_DELAY) return;
+	}
+	const quick = over && again && !NET.match && !event.isReplayEvent && !(tour && !tour.champ); // one more round
+	if (quick && gameNow() - over < RESTART_DELAY) return;
+	if (quick || event.key == "r" || event.key == "R") {
 		if (NET.match) {netRematch(); return;}
 		if (event.isTrusted) replayPlayback = null; // your own R starts a real game
 		const continuingWinstreak = !!(run && run.type == "winstreak" && over && !p.dead && run.wins > 0);
@@ -5253,6 +5660,7 @@ let frameId = 0;
 		expl = null;
 		replayPlayback = null;
 		screen = "menu";
+		sel = rows().length - 1;
 		return;
 	} else if (norm(event.key) == "p" && !actionof(event.key)) {
 		togglePause();
@@ -5271,7 +5679,7 @@ let frameId = 0;
 		const list = gs.filter(g => g.ai && !g.dead);
 		if (list.length > 1) tuned = list[(list.indexOf(tuned) + 1) % list.length];
 		return;
-	} else if (tour && over && (event.key == " " || event.key == "Enter")) {
+	} else if (tour && over && !tour.champ && (event.key == " " || event.key == "Enter")) {
 		tourAdvance();
 		return;
 	} else if (tour && !over && gs.every(g => g.ai) && (event.key == "s" || event.key == "S")) {
@@ -5281,11 +5689,13 @@ let frameId = 0;
 		replayEvent("down", event.key, event.shiftKey);
 		setlevel(tuned.cfg, event.key == "0" ? 9 : event.key - 1);
 		if (!over) unrated = true;
+		if (!over && run) run.tampered = true;
 		return;
 	} else if (step) {
 		replayEvent("down", event.key, event.shiftKey);
 		bump(tuned.cfg, step);
 		if (!over) unrated = true;
+		if (!over && run) run.tampered = true;
 		return;
 	}
 	if (p.ai || p.dead || over) return;
