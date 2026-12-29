@@ -1576,7 +1576,7 @@ function traveling(g) { // lines still on their way (they are part of g.pending)
 }
 function garbageSound(g, n) { // only your own board and the focused one are heard
 	if (n <= 0 || g.dead || !boltHeard(g)) return;
-	sound(`Agarbage_${GARBAGE_SIZES.find(([max]) => n <= max)[1]}`, 1, ctx2.currentTime, g.vol / 4);
+	sound(`Agarbage_${GARBAGE_SIZES.find(([max]) => n <= max)[1]}`, 1, ctx2.currentTime, g.vol / 2);
 }
 function stepTravel(now) { // traveling garbage that has arrived becomes pending
 	for (const g of gs) {
