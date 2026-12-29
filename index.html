@@ -194,7 +194,7 @@
       </div>
     </div>
     <script>
-      const SPLASH_TEXT = "Smaller replays and replay controls!"; // yellow subtitle under the title!
+      const SPLASH_TEXT = "New offline mode!"; // yellow subtitle under the title!
       const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
       const ctx2 = new (window.AudioContext || window.webkitAudioContext)();
       const sounds = {};
@@ -766,12 +766,38 @@
         updateReplayControls();
       }
       let b2bFlights = [];
-let lightningFlights = [];
-      async function load(name, file) { // load sound
-      	const response = await fetch(`https://scratchy2.github.io/prototypestudios/assets/${file}?t=${Date.now()}`);
-      	if (!response.ok) throw new Error(`failed to load ${name}: ${response.status}`);
-      	const data = await response.arrayBuffer();
-      	sounds[name] = await ctx2.decodeAudioData(data);
+	  let lightningFlights = [];
+      const OFFLINE_KEY = "4wide-offline";
+      let offline = false; // Settings > Offline mode: assets come from next to this file; the images are required, sounds are optional
+      try {offline = localStorage.getItem(OFFLINE_KEY) == "1";} catch (e) {}
+      let assetGen = 0; // bumped on every switch, so a slow load from the old source is thrown away
+      let assetsLoading = 0;
+      const assetsMissing = new Set();
+      const assetUrl = file => offline ? `./${file}` : `https://scratchy2.github.io/prototypestudios/assets/${file}`;
+      const assetsBlocked = () => offline && (assetsLoading > 0 || assetsMissing.size > 0); // offline mode won't run without every image
+      function audioElement(url) { // a page opened from disk may not fetch() files, but it may play them
+      	return new Promise((resolve, reject) => {
+      		const el = new Audio();
+      		el.preload = "auto";
+      		el.onloadedmetadata = () => resolve(el);
+      		el.onerror = () => reject(new Error("cannot load"));
+      		el.src = url;
+      	});
+      }
+      async function load(name, file) { // load sound; a missing or broken one is simply not used
+      	const gen = assetGen;
+      	try {
+      		let sound;
+      		if (offline && location.protocol == "file:") sound = await audioElement(assetUrl(file));
+      		else {
+      			const response = await fetch(`${assetUrl(file)}?t=${Date.now()}`);
+      			if (!response.ok) throw new Error(`${response.status}`);
+      			sound = await ctx2.decodeAudioData(await response.arrayBuffer());
+      		}
+      		if (gen == assetGen) sounds[name] = sound;
+      	} catch (e) {
+      		console.warn(`skipping sound ${file}:`, e);
+      	}
       }
       const AUDIO_KEY = "4wide-audio";
       const volume = {music: 100, sfx: 100}; // percent, set in Settings > Audio
@@ -788,6 +814,14 @@ let lightningFlights = [];
       function sound(name, rate=1, when=ctx2.currentTime, vol=1) { // play sound
       	const buffer = sounds[name];
       	if (!buffer) return;
+      	if (buffer instanceof HTMLAudioElement) {
+      		const clip = buffer.cloneNode();
+      		clip.volume = Math.min(1, 0.5 * vol * volumeOf("sfx"));
+      		clip.preservesPitch = false; // so the rate changes the pitch, as with Web Audio
+      		clip.playbackRate = rate;
+      		setTimeout(() => clip.play().catch(() => {}), Math.max(0, when - ctx2.currentTime) * 1000);
+      		return;
+      	}
       	const play = () => {
       		const source = ctx2.createBufferSource();
       		const gain = ctx2.createGain();
@@ -806,6 +840,7 @@ let lightningFlights = [];
       	return play();
       }
 	  function wsola(buf, f) { // time-stretch by factor f (overlap-add with waveform matching) so playing it f times faster keeps the original length
+		if (buf instanceof HTMLAudioElement) return buf; // no samples to stretch
 		const sr = buf.sampleRate, nc = buf.numberOfChannels, L = buf.length;
 		const win = Math.round(sr * 0.03 / 2) * 2, Hs = win / 2, Ha = Hs / f, tol = Math.round(sr * 0.006);
 		const data = [];
@@ -873,6 +908,17 @@ let lightningFlights = [];
 		function startMusic() {
 			if (musicSource || musicPending || over || screen != "play") return;
 			if (!sounds.Amusic) return;
+			if (sounds.Amusic instanceof HTMLAudioElement) {
+				const el = sounds.Amusic;
+				el.loop = true;
+				el.currentTime = 0;
+				el.volume = volumeOf("music");
+				const source = {stop: () => el.pause(), disconnect: () => {}};
+				musicSource = source;
+				musicGain = {gain: {set value(v) {el.volume = v;}}};
+				el.play().catch(() => {if (musicSource === source) musicSource = musicGain = null;});
+				return;
+			}
 			musicPending = true;
 			const play = () => {
 				musicPending = false;
@@ -898,7 +944,8 @@ let lightningFlights = [];
 			musicSource = null;
 			musicGain = null;
 		}
-		(async () => {await Promise.all([ // preload sounds
+		const GARBAGE_SIZES = [[2, "small"], [4, "medium"], [15, "large"], [60, "xlarge"], [Infinity, "xxlarge"]]; // up to this many lines at once
+		function loadSounds() {return Promise.all([ // preload sounds
 			load("A1lines", "4_1LINES.mp3"),
 			load("A2lines", "4_2LINES.mp3"),
 			load("A4lines", "4_4LINES.mp3"),
@@ -933,8 +980,10 @@ let lightningFlights = [];
 			load("Amusic", "4_music.mp3"),
 			load("Alightning", "4_LIGHTNING.mp3"),
 			load("Asuccess", "4_SUCCESS.mp3"),
-			load("Alightningattack", "4_lightning_attack.mp3")
-    ])})();
+			load("Alightningattack", "4_lightning_attack.mp3"),
+			...GARBAGE_SIZES.map(([, size]) => load(`Agarbage_${size}`, `4_garbage_${size}.mp3`))
+		]);}
+		loadSounds();
 		function aic(bot) { // create game
 			return {
 				ai: bot,
@@ -1123,7 +1172,7 @@ function setgames(defs, soloType) { // create the boards for a round
 		const startedMidFrame = activeFrameTime !== null;
 		const at = startedMidFrame ? activeFrameTime : gameNow();
 		replayRecording = {
-			version:2, kind:"match", at, setup:JSON.parse(JSON.stringify(setup)), controls:replayControlsSnapshot(),
+			version:2, kind:"match", at, travel:TRAVEL_MS, setup:JSON.parse(JSON.stringify(setup)), controls:replayControlsSnapshot(),
 			participants:defs.map(d => ({name:d.name, cfg:d.cfg ? {...d.cfg} : null, remote:!!d.remote, pid:d.pid || null, bot:!!d.bot, sdpc:d.sdpc})),
 			soloType:soloType || null,
 			frameIdStart:startedMidFrame ? frameId - 1 : frameId,
@@ -1431,7 +1480,14 @@ function syncBolts() { // every track keeps running in time, muted unless it's t
 	for (const b of bolts) {
 		const buf = sounds.Alightning;
 		const offset = (gameNow() - b.at) / 1000;
-		if (!b.src && buf && offset < buf.duration) {
+		if (!b.src && buf instanceof HTMLAudioElement && offset < buf.duration) {
+			const el = buf.cloneNode();
+			el.currentTime = Math.max(0, offset);
+			el.volume = 0;
+			el.play().catch(() => {});
+			b.src = {stop: () => el.pause(), disconnect: () => {}};
+			b.gain = {gain: {set value(v) {el.volume = Math.min(1, v);}}, disconnect: () => {}};
+		} else if (!b.src && buf && offset < buf.duration) {
 			b.src = ctx2.createBufferSource();
 			b.gain = ctx2.createGain();
 			b.src.buffer = buf;
@@ -1508,6 +1564,27 @@ function stackh(g) { // height of a board's stack
 	const top = g.board.findIndex(r => r.some(c => c != null));
 	return top < 0 ? 0 : bh - top;
 }
+const TRAVEL_MS = 500; // new garbage travels (half opacity, can't rise yet) this long before it is pending
+function garbageChunk(n, hole) { // a new entry for a board's queue
+	const ms = replayPlayback ? replayPlayback.travel || 0 : TRAVEL_MS; // older replays were recorded without travel
+	return ms > 0 ? {n: n, hole: hole, travel: gameNow() + ms} : {n: n, hole: hole};
+}
+function traveling(g) { // lines still on their way (they are part of g.pending)
+	let n = 0;
+	for (const c of g.pending) if (c.travel) n += c.n;
+	return n;
+}
+function garbageSound(g, n) { // only your own board and the focused one are heard
+	if (n <= 0 || g.dead || !boltHeard(g)) return;
+	sound(`Agarbage_${GARBAGE_SIZES.find(([max]) => n <= max)[1]}`, 1, ctx2.currentTime, g.vol);
+}
+function stepTravel(now) { // traveling garbage that has arrived becomes pending
+	for (const g of gs) {
+		let n = 0;
+		for (const c of g.pending) if (c.travel && now >= c.travel) {delete c.travel; n += c.n;}
+		garbageSound(g, n);
+	}
+}
 function recv(o, n, hole, b2b=0, from=null) { // receive normal garbage now; B2B surge only counts once it lands
 	if (o.sdpc) return; // the loop cannot take garbage
 	const flying = b2b > 0 && from;
@@ -1517,7 +1594,7 @@ function recv(o, n, hole, b2b=0, from=null) { // receive normal garbage now; B2B
 	if (o.bolt) {
 		if (receivedNow > 0) boltReceive(o, receivedNow);
 	} else {
-		if (total > 0) {o.pending.push({n: total, hole: hole}); o.inAt = now;}
+		if (total > 0) {o.pending.push(garbageChunk(total, hole)); o.inAt = now;}
 		if (n > 0) hit(o, n);
 		if (receivedNow > 0) boltReceive(o, receivedNow);
 	}
@@ -1763,6 +1840,7 @@ function setlevel(cfg, i) { // set ai level
       	let n = 0;
       	while (g.pending.length > 0 && n < cap) {
       		const chunk = g.pending[0];
+      		if (chunk.travel) break; // still traveling (newer entries are behind it)
       		const take = Math.min(chunk.n, cap - n);
       		for (let i = 0; i < take; i++) {
       			if (g.board[0].some(cell => cell != null)) g.dead = true;
@@ -2030,6 +2108,7 @@ function toggleExplain() { // pause / resume the trainer explanation
 			if (g.bolt) g.bolt.at += d;
 			for (const k of ["startT", "last", "lockat", "qAt", "spawnAt", "born", "next", "diedAt", "inAt", "fxt", "holdT", "holdAt", "lcAt", "rotAt", "lastPlaceAt", "grace"]) if (g[k]) g[k] += d;
 			if (g.pop && g.pop.born) g.pop.born += d;
+			for (const c of g.pending) if (c.travel) c.travel += d;
 			if (g.fl) for (const f of g.fl) f.born += d;
 		}
 		for (const f of b2bFlights.concat(lightningFlights, surgeHits)) f.born += d;
@@ -3367,7 +3446,14 @@ function place(g) { // place down piece
 		g.dispRed += ((incoming >= cap ? 1 : 0) - g.dispRed) * (A.on ? 1 - Math.exp(-10 * g.fdt) : 1);
 		ctx.fillStyle = `rgb(255, ${Math.round(136 * (1 - g.dispRed))}, 0)`;
 		const mw = 6 * u * (1 + 0.9 * spike(now - g.inAt, 60, 420)); // the meter fattens when garbage arrives
-		ctx.fillRect(g.left - 2 * u - mw, g.top + brh - g.dispIn * g.size, mw, g.dispIn * g.size);
+		const onWay = Math.min(traveling(g), g.dispIn), ready = g.dispIn - onWay;
+		ctx.fillRect(g.left - 2 * u - mw, g.top + brh - ready * g.size, mw, ready * g.size);
+		if (onWay > 0) {
+			const alpha = ctx.globalAlpha;
+			ctx.globalAlpha = alpha * 0.5;
+			ctx.fillRect(g.left - 2 * u - mw, g.top + brh - g.dispIn * g.size, mw, onWay * g.size);
+			ctx.globalAlpha = alpha;
+		}
 		drawfx(g);
 		drawDanger(g, now);
 		drawCallout(g, now);
@@ -3757,7 +3843,7 @@ function stepB2BFlights(now) { // land the flights: this is when the lines join 
 			if (f.to.bolt) {
 				boltReceive(f.to, f.n); // convert the arriving B2B surge into lightning lines
 			} else {
-				f.to.pending.push({n: f.n, hole: f.hole});
+				f.to.pending.push(garbageChunk(f.n, f.hole));
 				boltReceive(f.to, f.n);
 				f.to.inAt = now;
 				hit(f.to, f.n, 3);
@@ -3917,6 +4003,7 @@ function simulateFrame(time) {
 	if (tour && over && !tour.champ && gameNow() >= tour.nextAt) tourAdvance();
 	if (screen == "play" && over && !expl && run && run.nextAt && gameNow() >= run.nextAt && !replayPlayback) start(true); // next winstreak match
 	if (!expl) {stepB2BFlights(gameNow()); stepLightningFlights(gameNow());}
+	if (!over && !expl) stepTravel(activeFrameTime ?? gameNow());
 	if (replayPlayback && screen == "play") replayStep(gameNow());
 	if (!over && !expl) {
 		const n = gs.length;
@@ -3990,12 +4077,35 @@ function simulateFrame(time) {
 	}
 	activeFrameTime = null;
 }
+const SETTINGS_SCREENS = ["settings", "controls", "appearance", "audio"];
+function drawAssetError(cw, ch) { // offline mode with images loading or missing: nothing else runs
+	canvas.width = cw;
+	canvas.height = ch;
+	ctx.fillStyle = "#120038";
+	ctx.fillRect(0, 0, cw, ch);
+	ctx.textAlign = "center";
+	ctx.fillStyle = assetsMissing.size ? "#ff8888" : "#bdb7ff";
+	ctx.font = "bold 32px Kanchenjunga";
+	ctx.fillText(assetsMissing.size ? "OFFLINE MODE: MISSING IMAGES" : "Loading images...", cw / 2, 60);
+	ctx.fillStyle = "#bdb7ff";
+	ctx.font = "16px Kanchenjunga";
+	const files = [...assetsMissing].sort();
+	const perCol = Math.max(1, Math.floor((ch - 190) / 20));
+	const cols = Math.ceil(files.length / perCol);
+	files.forEach((f, i) => ctx.fillText(f, cw / 2 + (Math.floor(i / perCol) - (cols - 1) / 2) * Math.min(230, cw / cols), 105 + (i % perCol) * 20));
+	if (files.length) {
+		ctx.fillText("Put these files in the same folder as this page, then reload.", cw / 2, ch - 55);
+		ctx.fillText("Press Enter for Settings, where offline mode can be turned off.", cw / 2, ch - 30);
+	}
+	ctx.textAlign = "start";
+}
 function render(time) { // render board
 	syncBolts();
 	ctx.globalAlpha = 1;
 	updateRatingBox();
 	const cw = window.innerWidth;
 	const ch = window.innerHeight;
+	if (assetsBlocked() && !SETTINGS_SCREENS.includes(screen)) {drawAssetError(cw, ch); requestAnimationFrame(render); return;}
 	if (screen == "controls") {drawcontrols(cw, ch); requestAnimationFrame(render); return;}
 	if (screen == "settings") {drawhub(cw, ch); requestAnimationFrame(render); return;}
 	if (screen == "appearance") {drawappear(cw, ch); requestAnimationFrame(render); return;}
@@ -4175,9 +4285,31 @@ function render(time) { // render board
       const ctx = canvas.getContext("2d");
       const names = ["O", "T", "S", "Z", "L", "J", "I", "U"];
       const images = {};
-      for (let name of [...names, "UL", "garbage"]) {
-      	images[name] = new Image();
-      	images[name].src = `https://scratchy2.github.io/prototypestudios/assets/4_${name}.png`;
+      function loadImages() {
+      	for (const name of [...names, "UL", "garbage"]) {
+      		const gen = assetGen, file = `4_${name}.png`;
+      		assetsLoading += 1;
+      		images[name] = new Image();
+      		images[name].onload = () => {if (gen == assetGen) assetsLoading -= 1;};
+      		images[name].onerror = () => {
+      			if (gen != assetGen) return;
+      			assetsLoading -= 1;
+      			assetsMissing.add(file);
+      		};
+      		images[name].src = assetUrl(file);
+      	}
+      }
+      loadImages();
+      function setOffline(on) { // switch asset source and reload everything from it
+      	offline = on;
+      	try {localStorage.setItem(OFFLINE_KEY, on ? "1" : "0");} catch (e) {}
+      	assetGen += 1;
+      	assetsLoading = 0;
+      	assetsMissing.clear();
+      	stopMusic();
+      	for (const k in sounds) delete sounds[k]; // includes the cached pitch-shifted copies
+      	loadSounds();
+      	loadImages();
       }
       const pieces = {
       	"O": [[0, 1, 1], [0, 1, 1], [0, 0, 0]],
@@ -4585,7 +4717,7 @@ let frameId = 0;
       	} catch (e) {}
       }
       loadctl();
-      const SETTINGS_VERSION = 4; // bump when settings change; players are asked to review them
+      const SETTINGS_VERSION = 5; // bump when settings change; players are asked to review them
       let settingsSeen = NaN;
       try {settingsSeen = Number(localStorage.getItem("4wide-settings-ver"));} catch (e) {}
       function settingsStale() { // saved settings version doesn't match the code
@@ -4657,17 +4789,19 @@ let frameId = 0;
       	ctx.textAlign = "start";
       }
       function drawhub(cw, ch) { // settings categories
-      	drawlist(cw, ch, "SETTINGS", ["Controls  >", "Appearance  >", "Audio  >", "Back"], hsel, "Up/Down  select     Enter  open     Esc  back");
+      	drawlist(cw, ch, "SETTINGS", ["Controls  >", "Appearance  >", "Audio  >", `Offline mode:  < ${offline ? "on" : "off"} >`, "Back"], hsel, "Up/Down  select     Enter  open / toggle     Esc  back");
       }
       function hubkey(event) { // settings categories input
       	const k = event.key;
-      	if (k == "ArrowUp") hsel = (hsel + 3) % 4;
-      	else if (k == "ArrowDown") hsel = (hsel + 1) % 4;
+      	if (k == "ArrowUp") hsel = (hsel + 4) % 5;
+      	else if (k == "ArrowDown") hsel = (hsel + 1) % 5;
       	else if (k == "Escape") {markSettingsSeen(); screen = "menu";}
+      	else if (hsel == 3 && (k == "ArrowLeft" || k == "ArrowRight")) setOffline(!offline);
       	else if (k == "Enter" || k == " ") {
       		if (hsel == 0) {screen = "controls"; csel = 0; binding = null; bindmsg = "";}
       		else if (hsel == 1) {screen = "appearance"; asel = 0;}
       		else if (hsel == 2) {screen = "audio"; vsel = 0;}
+      		else if (hsel == 3) setOffline(!offline);
       		else {markSettingsSeen(); screen = "menu";}
       	}
       }
@@ -5423,7 +5557,7 @@ let frameId = 0;
       	if (c && c.name && c.matrix && c.source) m.c = {n: c.name, x: c.x, y: c.y, r: c.rot, m: c.matrix.map(r => r.join("")).join(","), s: c.source.map(r => r.map(k => "" + (k.sx / 20) + (k.sy / 20)).join("")).join(",")};
       	m.h = g.held && g.held.name || "";
       	m.q = g.bag.slice(0, 6).join("");
-      	m.pn = g.pending.map(k => [k.n, k.hole]);
+      	m.pn = g.pending.map(k => [k.n, k.hole, k.travel ? Math.max(0, Math.round(k.travel - now)) : 0]);
       	m.cb = g.combo; m.sg = g.surge; m.sn = g.sent; m.b2 = g.b2b; m.gt = g.got; m.bi = g.b2bIn; m.pl = g.placed;
       	m.bt = g.bolt ? [Math.round(now - g.bolt.at), g.bolt.need, Math.max(0, g.sent - g.bolt.base)] : 0;
       	m.ai = !g.dead && setup.target != "high" && gs.filter(o => !o.dead).length > 2 ? ((targetsOf(g)[0] || {}).pid || "") : "";
@@ -5496,9 +5630,14 @@ let frameId = 0;
       	if (typeof m.h == "string") g.held = m.h && pieces[m.h] ? {name: m.h} : {};
       	if (typeof m.q == "string") {const q = [...m.q].filter(c => pieces[c]); if (q.length >= 5) g.bag = q;}
       	if (Array.isArray(m.pn)) {
-      		const before = pendTotal(g);
-      		g.pending = m.pn.map(a => ({n: Math.max(0, +a[0] || 0), hole: Math.max(0, Math.min(bw - 1, +a[1] || 0))})).filter(c => c.n > 0);
+      		const before = pendTotal(g), readyBefore = before - traveling(g);
+      		g.pending = m.pn.map(a => {
+      			const c = {n: Math.max(0, +a[0] || 0), hole: Math.max(0, Math.min(bw - 1, +a[1] || 0))}, left = Math.min(TRAVEL_MS, +a[2] || 0);
+      			if (left > 0) c.travel = now + left;
+      			return c;
+      		}).filter(c => c.n > 0);
       		const after = pendTotal(g);
+      		garbageSound(g, after - traveling(g) - readyBefore); // the sender finished its travel before we did
       		if (after > before) {g.inAt = now; hit(g, after - before);}
       	}
       	const num = (v, d) => typeof v == "number" && isFinite(v) ? v : d;
@@ -5567,6 +5706,10 @@ let frameId = 0;
 	if (NET.ui) { // the online window is open: let it take the keyboard
 		if (event.key == "Escape" && NET.view != "count") netHide();
 		if (!event.target || !/^(INPUT|TEXTAREA|SELECT|BUTTON|SUMMARY)$/.test(event.target.tagName)) event.preventDefault();
+		return;
+	}
+	if (assetsBlocked() && !SETTINGS_SCREENS.includes(screen)) {
+		if (event.key == "Enter") {screen = "settings"; hsel = 3; event.preventDefault();}
 		return;
 	}
 	if (!event.isReplayEvent && event.target && /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(event.target.tagName)) return;
