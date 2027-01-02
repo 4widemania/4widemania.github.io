@@ -114,6 +114,14 @@
       #net .bag button.off {opacity: 0.3; background: transparent;}
       #net .bag button:disabled {cursor: default;}
       #net .bag button.on:disabled {opacity: 1;}
+      #net .box.lb {width: 520px; box-sizing: border-box;}
+      #net .lb .pl {max-height: 42vh; overflow-y: auto;}
+      #net .lb .pl li {display: flex; gap: 10px;}
+      #net .lb .pl li b {min-width: 38px;}
+      #net .lb .pl li span {flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;}
+      #net select {width: 100%; padding: 8px; border: 2px solid #2a0a6b; border-radius: 8px; background: #03000f; color: #fff; font: bold 14px Kanchenjunga, sans-serif;}
+      #net button.sel {background: #3a14a0;}
+      #net .lb .row button {padding: 7px 12px; font-size: 15px;}
       #toast {
         position: fixed;
         left: 50%;
@@ -194,7 +202,7 @@
       </div>
     </div>
     <script>
-      const SPLASH_TEXT = "New offline mode!"; // yellow subtitle under the title!
+      const SPLASH_TEXT = "Leaderboards on every singleplayer mode except normal!"; // yellow subtitle under the title!
       const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
       const ctx2 = new (window.AudioContext || window.webkitAudioContext)();
       const sounds = {};
@@ -246,16 +254,19 @@
         if (replaySession) showReplayControls();
       });
       function gameNow() {return replaySimNow === null ? performance.now() : replaySimNow;}
+      let ranked = null; // a run the leaderboard server can re-play: {token, seed, rng, base, t, log, live}
+      let verifying = false; // set on the server while it re-plays a run
       Math.random = () => {
+        const source = ranked && screen == "play" && !over ? ranked.rng : nativeRandom; // the server picked the seed
         if (replayRecording && !replayPlayback && screen == "play") {
           if (replayRandomMode == "ai") return nativeRandom(); // CPU planning is replaced by recorded commands.
-          const v = nativeRandom(); replayRecording.random.push(v); return v;
+          const v = source(); replayRecording.random.push(v); return v;
         }
         if (replayPlayback) {
           if (replayPlayback.version >= 2 && replayRandomMode == "ai") return nativeRandom();
           return replayPlayback.random[replayPlayback.randomAt++] ?? nativeRandom();
         }
-        return nativeRandom();
+        return source();
       };
       function replayEvent(type, key, shiftKey=false) {
         if (replayRecording && !replayPlayback && screen == "play" && !over)
@@ -284,7 +295,8 @@
         }
         const oldMode = replayRandomMode;
         replayRandomMode = "game";
-        try {acts[action](g);} finally {replayRandomMode = oldMode;}
+        countInput(g, action);
+        try {acts[action](g); cpuDas(g, action);} finally {replayRandomMode = oldMode;}
       }
       function replayCpuStep(g) {
         if (!replayPlayback || !replayPlayback.cpuByFrame) return;
@@ -292,7 +304,8 @@
         for (const action of actions) {
           const oldMode = replayRandomMode;
           replayRandomMode = "game";
-          try {acts[action](g);} finally {replayRandomMode = oldMode;}
+          countInput(g, action);
+          try {acts[action](g); cpuDas(g, action);} finally {replayRandomMode = oldMode;}
         }
       }
       async function replayZstd() {
@@ -601,6 +614,7 @@
         return index;
       }
       function replayStartMatch(index) {
+        ranked = null;
         const s = replaySession, rec = s.matches[index];
         s.matchIndex = index;
         s.frameAt = 0;
@@ -1034,7 +1048,7 @@
 				hist: [], hint: null, hintKey: "",
 				rate: 0,
 				got: 0, aim: null, lines: 0, countHud: {v: 0, at: -1e9, glide: 600}, bolt: null, b2bIn: 0, boltSent: 0, boltPct: 20, boltRecv: 0, boltHud: null,
-				down: false, placed: 0, lastPlaceAt: 0, ppsNow: 0, planAtk: 0, holdT: 0, heldMs: 0, holdDebt: false, read: null, readAt: 0
+				down: false, spill: [], byGarbage: false, rose: false, spilled: false, inputs: 0, faults: 0, shifts: {dir: "", n: 0}, placed: 0, lastPlaceAt: 0, ppsNow: 0, planAtk: 0, holdT: 0, heldMs: 0, holdDebt: false, read: null, readAt: 0
 			};
 		}
 // ---- secret: SDPC loop (Konami code on a 10x20 board) ----
@@ -1224,9 +1238,15 @@ function setgames(defs, soloType) { // create the boards for a round
 	for (const g of gs) spawn(g);
 	startMusic();
 }
-function start(continuingWinstreak=false) { // start game
+function start(continuingWinstreak=false, ready=false) { // start game
 	if (modes[setup.mode].id == "online") {netOpen(); return;}
 	if (NET.ws) netClose(); // an offline game leaves the online room
+	if (modes[setup.mode].id == "solo" && !replayPlayback && !replaySession && needsName()) {namePrompt(() => start(continuingWinstreak)); return;}
+	if (!ready) {
+		ranked = null;
+		ticketSeq++; // anything still being fetched is out of date
+		if (wantsTicket()) {requestTicket(); return;}
+	}
 	const startingWinstreak = modes[setup.mode].id == "solo" && setup.solo == "winstreak";
 	if (!replayPlayback) {
 		if (startingWinstreak && !continuingWinstreak) replaySeriesRecording = {version:2, kind:"series", gap:2500, matches:[], complete:false};
@@ -1456,7 +1476,7 @@ function strike(g) { // too slow: 999 garbage and death
 	}
 	g.lc = [];
 	g.inAt = gameNow();
-	g.dead = true;
+	g.dead = g.byGarbage = true;
 	if (heard) flashbang();
 }
 function flashbang() { // blinding white over the whole page, held, then slowly recovering
@@ -1614,7 +1634,7 @@ function piled(g) { // garbage stuck on you: pending + garbage rows already on t
 function mercyCheck(g, now) { // too much garbage to ever recover from: automatic loss
 	if (gs.length < 2 || g.dead || g.remote || now - g.startT < MERCY_AFTER) return;
 	if (piled(g) < Math.max(MERCY_MIN, MERCY_RATIO * g.sent)) return;
-	g.dead = true;
+	g.dead = g.byGarbage = true;
 	g.mercy = true;
 	g.pop = {n: 0, mercy: true, perfect: false, born: now, ox: 0, oy: 0.4, rot: (nativeRandom() - 0.5) * 0.3, hue: 0, acc: 0};
 	popBurst(g, g.pop, 20, false);
@@ -1765,7 +1785,7 @@ function setlevel(cfg, i) { // set ai level
 			rs.push({type: "randomize"});
 		}
 	}
-	rs.push({type: "replay"}, {type: "titles"});
+	rs.push({type: "replay"}, {type: "lb"}, {type: "titles"});
 	rs.push({type: "multiplier"}, {type: "width"}, {type: "height"}, {type: "spin"}, ...(setup.w == 4 && m.id != "online" ? [{type: "assist"}, {type: "trainer"}] : []), {type: "boards"}, {type: "pieces"}, {type: "controls"}, {type: "start"});
 	return rs;
 }
@@ -1836,6 +1856,25 @@ function setlevel(cfg, i) { // set ai level
       	}
       	return n;
       }
+const METER_EXTRA = 100; // lines the garbage meter can rise above the board
+const SPILL_MAX = 20; // lines of garbage that can stick out above a board lost to garbage
+function overflow(g) { // a garbage loss: the rest of the queue keeps pushing the stack up past the top
+	if (g.spilled || g.remote) return;
+	g.spilled = true;
+	const height = () => {const top = g.board.findIndex(r => r.some(c => c != null)); return g.spill.length + (top < 0 ? 0 : bh - top);};
+	let n = 0;
+	while (g.pending.length > 0 && height() < bh + SPILL_MAX) {
+		const chunk = g.pending[0];
+		const row = g.board.shift();
+		if (g.spill.length || row.some(c => c != null)) g.spill.push(row);
+		g.board.push(Array.from({length: bw}, (_, x) => x == chunk.hole ? null : trash));
+		n += 1;
+		if (--chunk.n <= 0) g.pending.shift();
+	}
+	g.spill = g.spill.slice(-SPILL_MAX); // oldest (highest) rows go first
+	if (n > 0) {for (const c of g.lc) c.y -= n; hit(g, n);}
+}
+
       function garbage(g) { // incoming garbage
       	let n = 0;
       	while (g.pending.length > 0 && n < cap) {
@@ -1843,14 +1882,16 @@ function setlevel(cfg, i) { // set ai level
       		if (chunk.travel) break; // still traveling (newer entries are behind it)
       		const take = Math.min(chunk.n, cap - n);
       		for (let i = 0; i < take; i++) {
-      			if (g.board[0].some(cell => cell != null)) g.dead = true;
-      			g.board.shift();
+      			if (g.board[0].some(cell => cell != null)) g.dead = g.byGarbage = true;
+      			const row = g.board.shift();
+      			if (g.dead) g.spill.push(row);
       			g.board.push(Array.from({length: bw}, (_, x) => x == chunk.hole ? null : trash));
       		}
       		chunk.n -= take;
       		n += take;
       		if (chunk.n == 0) g.pending.shift();
       	}
+      	if (n > 0) g.rose = true;
       	if (n > 0) for (const c of g.lc) c.y -= n; // no shake here: the board already shook when the garbage arrived
       }
       function clear(g, spin) { // clear lines
@@ -2124,7 +2165,7 @@ function togglePause() { // P: freeze an offline game
 		if (!expl.text) toggleExplain(); // resumes and shifts every timer
 		return;
 	}
-	if (!over && !NET.match) expl = {at: gameNow(), text: null};
+	if (!over && !NET.match) {expl = {at: gameNow(), text: null}; if (ranked) ranked.void = true;} // a paused run is not ranked
 }
 function drawPause(cw, ch) {
 	ctx.save();
@@ -2183,10 +2224,11 @@ function spawn(g) { // spawn next piece
       	g.qAt = gameNow();
       	g.spawnAt = g.qAt;
       	g.rotAng = 0;
+      	g.inputs = 0; g.shifts = {dir: "", n: 0};
       	if (!g.ai) {g.hist.push(next); if (g.hist.length > 8) g.hist.shift();}
       	g.curr = {name: next, matrix: pieces[next], source: pieces[next].map((r, y) => r.map((_, x) => ({sx: x * 20, sy: y * 20}))), x: spawnx, y: spawny, rot: 0};
       	if (g.resets > 0) {g.lockat = 0; g.resets -= 1;}
-      	if (collision(g, g.curr.matrix, g.curr.x, g.curr.y) || touching(g) || stuck(g)) g.dead = true; // top out
+      	if (collision(g, g.curr.matrix, g.curr.x, g.curr.y) || touching(g) || stuck(g)) {g.dead = true; if (g.rose) g.byGarbage = true;} // top out
       	else if (assistOn(g)) assistNext(g);
       }
       function lock(g) { // lock piece
@@ -2214,12 +2256,13 @@ function spawn(g) { // spawn next piece
       		g.rotated = false;
       	}
       	reset(g.held);
+      	g.inputs = 0; g.shifts = {dir: "", n: 0};
       	g.hold = false;
       	g.holdAt = gameNow();
       	g.spawnAt = g.holdAt;
       	g.rotAng = 0;
       	if (g.resets > 0) {g.lockat = 0; g.resets -= 1;}
-      	if (collision(g, g.curr.matrix, g.curr.x, g.curr.y) || touching(g) || stuck(g)) g.dead = true; // top out
+      	if (collision(g, g.curr.matrix, g.curr.x, g.curr.y) || touching(g) || stuck(g)) {g.dead = true; if (g.rose) g.byGarbage = true;} // top out
       }
       function options(g) { // every placement reachable with the current or hold piece
 	const roots = [{name: g.curr.name, x: g.curr.x, y: g.curr.y, rot: g.curr.rot, next: g.bag[0]}];
@@ -2246,8 +2289,58 @@ function spawnhit(rows, name) { // would a piece spawning on these rows top out
 	}
 	return false;
 }
+function fewestInputs(g) { // fewest presses from spawn that hard drop onto these cells; null if it takes a soft drop
+	const end = g.curr;
+	const key = (m, x, y) => m.flatMap((r, dy) => r.flatMap((v, dx) => v ? [(y + dy) * 64 + x + dx] : [])).join();
+	const goal = key(end.matrix, end.x, end.y);
+	const name = end.name == "UL" ? "U" : end.name;
+	let layer = [{name: name, rot: 0, x: spawnx, y: spawny}];
+	const seen = new Set([`${name},0,${spawnx},${spawny}`]);
+	for (let depth = 0; layer.length && depth <= 8; depth++) {
+		const next = [];
+		const add = s => {const k = `${s.name},${s.rot},${s.x},${s.y}`; if (!seen.has(k)) {seen.add(k); next.push(s);}};
+		for (const s of layer) {
+			const m = shapes[s.name][s.rot];
+			let y = s.y;
+			while (!collision(g, m, s.x, y + 1)) y++;
+			if (key(m, s.x, y) == goal) return depth;
+			for (const dx of [-1, 1]) {
+				if (collision(g, m, s.x + dx, s.y)) continue;
+				add({...s, x: s.x + dx}); // tap
+				let x = s.x + dx;
+				while (!collision(g, m, x + dx, s.y)) x += dx;
+				add({...s, x: x}); // held all the way (DAS)
+			}
+			const turns = [["cw", s.name, (s.rot + 1) % 4], ["ccw", s.name, (s.rot + 3) % 4], ["180", s.name, (s.rot + 2) % 4]];
+			if (twin[s.name]) turns.push(["cw", twin[s.name], s.rot]); // morph
+			for (const [dir, to, rot] of turns) {
+				const kick = kicks[dir].find(([dx, dy]) => !collision(g, shapes[to][rot], s.x + dx, s.y + dy));
+				if (kick) add({name: to, rot: rot, x: s.x + kick[0], y: s.y + kick[1]});
+			}
+		}
+		layer = next;
+	}
+	return null;
+}
+function countInput(g, action) { // one press per move or turn; soft drop, hard drop and hold are free
+	if (!["left", "right", "cw", "ccw", "flip", "180", "morph", "x"].includes(action)) {g.shifts = {dir: "", n: 0}; return;}
+	g.inputs += 1;
+	g.shifts = {dir: action, n: g.shifts.dir == action ? g.shifts.n + 1 : 1};
+}
+function cpuDas(g, action) { // CPUs move a cell at a time: a run that ends against a wall counts as one held press
+	if ((action != "left" && action != "right") || g.shifts.n < 2) return;
+	if (!collision(g, g.curr.matrix, g.curr.x + (action == "left" ? -1 : 1), g.curr.y)) return;
+	g.inputs -= g.shifts.n - 1;
+	g.shifts.n = 1;
+}
+function finesseOf(g) { // % of placed pieces that used no more presses than needed
+	return g.placed > 0 ? 100 * Math.max(0, 1 - g.faults / g.placed) : 100;
+}
 function place(g) { // place down piece
       	const spin = spinCheck(g, g.curr.name, g.curr.matrix, g.curr.x, g.curr.y, g.rotated);
+      	const best = fewestInputs(g);
+      	if (best !== null && g.inputs > best) g.faults += 1;
+      	g.rose = false;
       	const cells = [];
       	for (let row = 0; row < g.curr.matrix.length; row++) {
       		for (let col = 0; col < g.curr.matrix[row].length; col++) {
@@ -2408,6 +2501,9 @@ function place(g) { // place down piece
       		}
       	}
       }
+function drawspill(g) { // rows pushed out above the board; drawn inside the board's transform, so they fall with it
+	for (let i = 0; i < g.spill.length; i++) g.spill[g.spill.length - 1 - i].forEach((c, x) => {if (c) drawc(g, c, x, -1 - i);});
+}
       function drawcurr(g, now) { // the falling piece: glides between cells, pops in on spawn, and swings into each spin
       	const c = g.curr;
       	if (g.vc !== c) {g.vc = c; g.vx = c.x; g.vy = c.y;} // a new piece snaps to its start
@@ -3430,7 +3526,8 @@ function place(g) { // place down piece
 		ctx.fillRect(g.left, g.top, brw, brh);
 		if (appear.grid) gridlines(g);
 		drawb(g);
-		if (g.curr.name) drawcurr(g, now);
+		drawspill(g);
+		if (g.curr.name && !g.spill.length) drawcurr(g, now);
 		if (!g.ai && !g.dead && appear.ghost) {
 			ctx.globalAlpha = 0.54;
 			let gdy = 0;
@@ -3440,7 +3537,7 @@ function place(g) { // place down piece
 			ctx.globalAlpha = 1;
 		}
 		if (trainOn(g) && !g.dead && !over) drawhint(g);
-		const incoming = Math.min(g.pending.reduce((a, c) => a + c.n, 0), bh);
+		const incoming = Math.min(g.pending.reduce((a, c) => a + c.n, 0), bh + METER_EXTRA); // may run off the top of the screen
 		g.dispIn += (incoming - g.dispIn) * (A.on ? 1 - Math.exp(-12 * g.fdt) : 1); // meter glides to its value
 		if (Math.abs(incoming - g.dispIn) < 0.01) g.dispIn = incoming;
 		g.dispRed += ((incoming >= cap ? 1 : 0) - g.dispRed) * (A.on ? 1 - Math.exp(-10 * g.fdt) : 1);
@@ -3563,13 +3660,14 @@ function place(g) { // place down piece
 		const elapsed = Math.max(0.001, ((over || (expl ? expl.at : gameNow())) - g.startT) / 60000);
 		const apm = g.sent / elapsed;
 		const pps = g.placed / (elapsed * 60);
-		const eff = (pps * pps * (Math.pow(apm, 1.5) + g.lines) / Math.sqrt(g.placed)) / 4;
+		const finesse = finesseOf(g);
+		const eff = Math.sqrt((pps * pps * (Math.pow(apm, 1.5) + g.lines) / Math.sqrt(g.placed)) / 4 + finesse / 10);
 		ctx.save();
 		ctx.textAlign = "left";
 		ctx.font = `bold ${Math.max(9, Math.round(13 * u))}px Kanchenjunga`;
 		ctx.fillStyle = "#ffe21f";
 		const sy = Math.min(canvas.height - 8, g.top + brh + 18 * u);
-		ctx.fillText(`APM ${apm.toFixed(1)}   PPS ${pps.toFixed(2)} (${g.placed})   EFF ${eff.toFixed(2)}`, g.left, sy);
+		ctx.fillText(`APM ${apm.toFixed(1)}   PPS ${pps.toFixed(2)} (${g.placed})   FINESSE ${finesse.toFixed(1)}%   EFF ${eff.toFixed(2)}`, g.left, sy);
 		ctx.restore();
 	}
 }
@@ -3601,6 +3699,7 @@ function place(g) { // place down piece
 		else if (row.type == "cheese") text = `Garbage rows:  < ${cheeseRows()} >`;
 		else if (row.type == "multiplier") text = `Garbage multiplier:  < ${setup.garbageMultiplier.toFixed(1)}x >`;
 		else if (row.type == "replay") text = "Replays  >";
+		else if (row.type == "lb") text = "Leaderboards  >";
 		else if (row.type == "titles") text = `Level ${levelOf(profile.xp)}: ${myTitle()}  >`;
 		else if (row.type == "count") text = `${m.label}:  < ${setup.counts[m.id]} >`;
 		else if (row.type == "target") text = `Garbage target:  < ${setup.target == "even" ? "evenly spread" : "highest stack"} >`;
@@ -4021,12 +4120,14 @@ function simulateFrame(time) {
 			} else {inputstep(gameNow()); tick(g, time);}
 		}
 		for (const g of gs) mercyCheck(g, gameNow());
+		for (const g of gs) if (g.dead && g.byGarbage) overflow(g);
 		netStep(gameNow());
 		stepRun(gameNow());
 		stepBolts(gameNow());
 		const alive = gs.filter(g => !g.dead);
 		for (const g of gs) {
 			if (g.dead && !g.diedAt) {
+				if (g.byGarbage) overflow(g);
 				g.diedAt = gameNow();
 				g.tilt = nativeRandom() < 0.5 ? -1 : 1;
 				g.place = alive.length + 1;
@@ -4043,6 +4144,7 @@ function simulateFrame(time) {
 		const solo = modes[setup.mode].id == "solo";
 		if (solo ? (setup.solo == "winstreak" ? p.dead || gs.some(g => g.ai && g.dead) : p.dead || (run && run.done)) : alive.length <= 1) { // round just ended
 			over = gameNow();
+			if (verifying) {activeFrameTime = null; return;}
 			stopMusic();
 			if (alive.length == 1) alive[0].place = 1;
 			const oldRating = rating;
@@ -4124,7 +4226,7 @@ function render(time) { // render board
 	}
 	if (replaySession) advanceReplay(performance.now());
 	else {
-		if (screen == "play" && !(expl && !expl.text)) {replayRecordFrame(time); simulateFrame(time);}
+		if (screen == "play" && !(expl && !expl.text)) liveFrame(time);
 	}
 	canvas.width = cw;
 	canvas.height = ch;
@@ -5036,6 +5138,7 @@ let frameId = 0;
       	if (replayPlayback || !p || p.ai) return;
       	countRound();
       	const solo = modes[setup.mode].id == "solo";
+      	if (solo) lbRound();
       	if (solo && recordsCount(p)) {
       		const type = run ? run.type : "normal";
       		const time = Math.max(0, runTime());
@@ -5301,6 +5404,7 @@ let frameId = 0;
       }
       function netHide() {
       	NET.ui = false;
+      	if (netEl.contains(document.activeElement)) document.activeElement.blur(); // a hidden field or button would swallow game keys
       	netEl.hidden = true;
       }
       function netOpen() { // menu: Online > Enter
@@ -5334,7 +5438,7 @@ let frameId = 0;
       	if (a != "bag") {netSend({t: "cfg", s: netSettings()}); netRender();}
       }
       function netRender() {
-      	if (!NET.ui) return;
+      	if (!NET.ui || NET.view == "name" || NET.view == "lb") return; // those two draw themselves
       	const me = NET.players.find(x => x.id == NET.id);
       	const host = NET.host == NET.id;
       	let h = "";
@@ -5424,7 +5528,216 @@ let frameId = 0;
       		netShow("connect");
       	} else if (a == "close") {
       		netHide();
+      		if (document.activeElement) document.activeElement.blur(); // a focused button would swallow game keys
+      	} else if (a == "name-save") {
+      		nameSave();
+      	} else if (a == "name-back") {
+      		if (LB.nameBack) LB.nameBack(); else netAction("close");
+      	} else if (a == "lb-mode") {
+      		lbOpen(el.dataset.m);
+      	} else if (a == "lb-name") {
+      		namePrompt(() => lbOpen(LB.mode), "Save name", () => lbOpen(LB.mode));
       	}
+      }
+      // ---- singleplayer leaderboards ----
+      const LB_MODES = ["sprint", "cheese", "attack", "lightning", "winstreak"]; // every singleplayer mode but normal
+      const LB = {mode: "sprint", boards: [], board: null, entries: null, err: "", seq: 0, after: null, nameBack: null, label: ""};
+      function isOffline() {return offline || navigator.onLine === false;}
+      function needsName() {return !isOffline() && !NET.name.trim();}
+      function playerId() { // tells your own scores apart from others using the same name
+      	let id = "";
+      	try {id = localStorage.getItem("4wide-pid") || "";} catch (e) {}
+      	if (!id) {
+      		id = LB.pid || Array.from({length: 24}, () => Math.floor(nativeRandom() * 36).toString(36)).join("");
+      		try {localStorage.setItem("4wide-pid", id);} catch (e) {}
+      	}
+      	return LB.pid = id;
+      }
+      function namePrompt(after, label="Save and play", back=null) { // quick name entry, styled like the online lobby
+      	LB.after = after; LB.nameBack = back; LB.label = label;
+      	NET.ui = true;
+      	NET.view = "name";
+      	netEl.hidden = false;
+      	netEl.innerHTML = `<div class="box"><h2>SET YOUR NAME</h2>
+      <div class="sub">Singleplayer scores go on the leaderboards under this name.</div>
+      <label>Your name<input id="lbname" maxlength="16" autocomplete="off" value="${netEsc(NET.name)}" placeholder="user50500"></label>
+      <div class="err" id="lberr"></div>
+      <div class="row"><button data-a="name-save">${netEsc(label)}</button><button data-a="name-back" class="quiet">Back</button></div></div>`;
+      	document.getElementById("lbname").focus();
+      }
+      function nameSave() {
+      	const name = document.getElementById("lbname").value.replace(/[<>\u0000-\u001f\u007f]/g, "").trim().slice(0, 16);
+      	if (!name) {document.getElementById("lberr").textContent = "Enter a name first."; return;}
+      	NET.name = name;
+      	try {localStorage.setItem("4wide-name", name);} catch (e) {}
+      	netAction("close");
+      	if (LB.after) LB.after();
+      }
+      function lbUrl(path) {return netServer().replace(/^ws/i, "http") + path;}
+      function lbRules(mode, w, h) { // the rules a score was set under: only equal games share a board
+      	return {mode: mode, w: w, h: h, spin: !!setup.spinall, mult: Math.round(setup.garbageMultiplier * 10) / 10, pieces: bagp().join(""),
+      		rows: mode == "cheese" ? Math.max(1, Math.min(setup.cheese, h - 3)) : 0};
+      }
+      function lbKey(b) {return [b.mode, b.w, b.h, b.spin ? 1 : 0, b.mult, b.pieces, b.rows].join("|");}
+      function lbLabel(b) {return `${b.w} x ${b.h}${b.rows ? `, ${b.rows} garbage rows` : ""}, ${Number(b.mult).toFixed(1)}x garbage, bag ${b.pieces}${b.spin ? ", all spins" : ""}`;}
+      function lbScore(mode, v) {
+      	if (mode == "attack") return `${v} sent`;
+      	if (mode == "winstreak") return `${v} win${v == 1 ? "" : "s"}`;
+      	const t = Math.floor(v / 10), s = (t % 6000) / 100;
+      	return `${Math.floor(t / 6000)}:${s < 10 ? "0" : ""}${s.toFixed(2)}`;
+      }
+      async function lbFetch(path, options) {
+      	const res = await fetch(lbUrl(path), options);
+      	const data = await res.json();
+      	if (!res.ok) throw new Error(data.error || "Request failed.");
+      	return data;
+      }
+      function lbOpen(mode) { // menu: Leaderboards
+      	LB.mode = LB_MODES.includes(mode) ? mode : LB.mode;
+      	LB.board = lbRules(LB.mode, setup.w, setup.h); // start on the rules set in the menu
+      	LB.boards = [];
+      	NET.ui = true;
+      	NET.view = "lb";
+      	netEl.hidden = false;
+      	lbLoad();
+      }
+      async function lbLoad() {
+      	const seq = ++LB.seq, board = LB.board;
+      	LB.entries = null; LB.err = "";
+      	if (isOffline()) {LB.err = "Leaderboards need the internet. Turn off offline mode and connect."; lbRender(); return;}
+      	lbRender();
+      	try {
+      		const q = new URLSearchParams({...board, spin: board.spin ? "1" : "0", you: playerId()});
+      		const [list, top] = await Promise.all([lbFetch(`/lb/boards?mode=${board.mode}`), lbFetch(`/lb?${q}`)]);
+      		if (seq != LB.seq) return; // a newer request replaced this one
+      		LB.boards = list.boards;
+      		LB.entries = top.entries;
+      	} catch (e) {
+      		if (seq != LB.seq) return;
+      		LB.err = "Could not load the leaderboard. Check your connection and that the server is updated.";
+      	}
+      	lbRender();
+      }
+      function lbRender() {
+      	if (!NET.ui || NET.view != "lb") return;
+      	const current = lbKey(LB.board);
+      	const boards = LB.boards.some(b => lbKey(b) == current) ? LB.boards : [LB.board, ...LB.boards];
+      	const rows = (LB.entries || []).map((e, i) => `<li${e.you ? " class=\"me\"" : ""}><b>#${i + 1}</b><span>${netEsc(e.name)}${e.you ? " (you)" : ""}</span><em>${lbScore(LB.mode, e.score)}</em></li>`).join("");
+      	netEl.innerHTML = `<div class="box lb"><h2>LEADERBOARDS</h2>
+      <div class="row">${LB_MODES.map(m => `<button data-a="lb-mode" data-m="${m}" class="${m == LB.mode ? "sel" : "quiet"}">${m}</button>`).join("")}</div>
+      <label>Rules<select id="lbboard">${boards.map(b => `<option value="${netEsc(lbKey(b))}"${lbKey(b) == current ? " selected" : ""}>${netEsc(lbLabel(b))}</option>`).join("")}</select></label>
+      <div class="sub small">${VERIFIED_MODES.includes(LB.mode) ? "Every score here was re-played and checked by the server." : "Winstreaks are not verified."}</div>
+      <ul class="pl">${rows || (LB.err ? "" : `<li>${LB.entries ? "No scores yet." : "loading..."}</li>`)}</ul>
+      <div class="err">${netEsc(LB.err)}</div>
+      <div class="row"><button data-a="lb-name">Name: ${netEsc(NET.name || "not set")}</button><button data-a="close" class="quiet">Back</button></div></div>`;
+      }
+      netEl.addEventListener("change", ev => {
+      	if (ev.target.id != "lbboard") return;
+      	const b = LB.boards.find(x => lbKey(x) == ev.target.value) || lbRules(LB.mode, setup.w, setup.h);
+      	LB.board = b;
+      	lbLoad();
+      });
+      async function lbSubmit(mode, score) { // send a finished singleplayer score
+      	if (isOffline() || !NET.name.trim() || !LB_MODES.includes(mode) || !(score > 0)) return;
+      	const body = JSON.stringify({board: lbRules(mode, bw, bh), id: playerId(), name: NET.name.trim(), score: score});
+      	try {
+      		const r = await lbFetch("/lb", {method: "POST", headers: {"content-type": "text/plain"}, body: body});
+      		if (r.improved && r.rank) netToast(`Leaderboard: you are #${r.rank} in ${mode}`);
+      		else netToast("Score sent to the leaderboard");
+      	} catch (e) {netToast("Could not submit your score to the leaderboard");}
+      }
+      function lbRound() { // runs when a real singleplayer round ends
+      	if (!run) return; // normal has no leaderboard
+      	const type = run.type, time = Math.floor(runTime());
+      	if (type == "winstreak") { // every match of the streak has to count, under the same rules
+      		if (p.dead) return;
+      		const key = lbKey(lbRules(type, bw, bh));
+      		if (run.wins == 1) {setup.lbStreakKey = key; setup.lbStreakBad = false;}
+      		if (!recordsCount(p) || setup.lbStreakKey !== key) setup.lbStreakBad = true;
+      		if (!setup.lbStreakBad) lbSubmit(type, run.wins);
+      		return;
+      	}
+      	if (!recordsCount(p) || (type != "lightning" && !run.done)) return;
+      	if (ranked && !ranked.void) lbSubmitRun(ranked);
+      	else netToast("This run was not ranked");
+      }
+      // ---- ranked runs: the server picks the seed, we log every frame and key, it re-plays them ----
+      const VERIFIED_MODES = ["sprint", "cheese", "attack", "lightning"]; // a winstreak depends on live CPUs
+      let ticketSeq = 0;
+      function wantsTicket() {
+      	return modes[setup.mode].id == "solo" && VERIFIED_MODES.includes(setup.solo) && !replayPlayback && !replaySession && !isOffline() && !!NET.name.trim()
+      		&& !(setup.w == 4 && (setup.comboAssist || setup.trainer)) && !(sdpcArmed && setup.w == 10 && setup.h == 20);
+      }
+      async function requestTicket() {
+      	const seq = ticketSeq, from = screen, rules = lbRules(setup.solo, setup.w, setup.h);
+      	const stale = () => seq != ticketSeq || screen != from || NET.ui || lbKey(lbRules(setup.solo, setup.w, setup.h)) != lbKey(rules) || modes[setup.mode].id != "solo";
+      	netToast("Starting a ranked run...");
+      	let t = null;
+      	try {t = await lbFetch("/lb/start", {method: "POST", headers: {"content-type": "text/plain"}, body: JSON.stringify({board: rules}), signal: AbortSignal.timeout(4000)});}
+      	catch (e) {}
+      	if (stale()) return;
+      	netToastEl.style.opacity = 0;
+      	if (t && typeof t.run == "string") rankedRound({token: t.run, seed: t.seed, live: true});
+      	else {netToast("Leaderboard unreachable: this run is not ranked"); start(false, true);}
+      }
+      function rankedRound(r) { // start a round on a frozen clock and a seeded generator
+      	ranked = {...r, rng: mulberry32(r.seed), base: r.base ?? Math.floor(performance.now()), t: 0, log: [], void: false};
+      	replaySimNow = ranked.base;
+      	over = 0; // the boards draw their first pieces before setgames clears this, and they must use the run's seed
+      	screen = "play";
+      	start(false, true);
+      	if (ranked.live) replaySimNow = null;
+      }
+      function tickRanked() { // whole milliseconds since the start: the only times the simulation sees
+      	const d = Math.max(0, Math.floor(performance.now()) - ranked.base - ranked.t);
+      	ranked.t += d;
+      	replaySimNow = ranked.base + ranked.t;
+      	return d;
+      }
+      function logInput(kind, act) {ranked.log.push([tickRanked(), kind, act]);} // leaves the clock frozen
+      function liveFrame(time) {
+      	if (!ranked || !ranked.live || over) {replayRecordFrame(time); simulateFrame(time); return;}
+      	ranked.log.push(tickRanked());
+      	const at = replaySimNow;
+      	replayRecordFrame(at);
+      	simulateFrame(at);
+      	replaySimNow = null;
+      }
+      async function lbSubmitRun(r) {
+      	const body = JSON.stringify({run: r.token, id: playerId(), name: NET.name.trim(), base: r.base, log: r.log, handling: {...handling, sdf: isFinite(handling.sdf) ? handling.sdf : "inf"}});
+      	netToast("Checking your run...");
+      	try {
+      		const res = await lbFetch("/lb", {method: "POST", headers: {"content-type": "text/plain"}, body: body});
+      		netToast(res.improved && res.rank ? `Verified! You are #${res.rank}` : "Run verified");
+      	} catch (e) {netToast(`Score not accepted: ${e.message}`);}
+      }
+      function verifyRun(data) { // server only: re-play a logged run and read the score off the result
+      	const {board, seed, base, log} = data, h = data.handling || {};
+      	const num = (v, lo, hi) => {v = Number(v); if (!(v >= lo && v <= hi)) throw new Error("bad handling"); return v;};
+      	handling = {...handling, das: num(h.das, 0, 20), arr: num(h.arr, 0, 15), dcd: num(h.dcd, 0, 20), sdf: h.sdf === "inf" ? Infinity : num(h.sdf, 1, SDF_MAX), safelock: !!h.safelock, softfirst: !!h.softfirst, dascancel: !!h.dascancel};
+      	Object.assign(setup, {mode: modes.findIndex(m => m.id == "solo"), solo: board.mode, w: board.w, h: board.h, spinall: board.spin, garbageMultiplier: board.mult, cheese: board.rows || setup.cheese, comboAssist: false, trainer: false, pieces: Object.fromEntries(names.map(n => [n, board.pieces.includes(n)]))});
+      	const acts = ["left", "right", "soft", "hard", "cw", "ccw", "flip", "morph", "hold"];
+      	keys = {...keys, ...Object.fromEntries(Object.keys(keys).map(a => [a, `k_${a}`]))};
+      	const event = a => ({key: acts.includes(a) ? `k_${a}` : "k_none", repeat: false, shiftKey: false, isReplayEvent: true, target: {tagName: "BODY"}, preventDefault() {}});
+      	verifying = true;
+      	NET.name = "verify";
+      	rankedRound({token: "", seed: seed, base: base, live: false});
+      	let t = 0, frames = 0;
+      	for (const e of log) {
+      		if (over) break;
+      		const frame = typeof e == "number", d = frame ? e : e[0];
+      		if (!Number.isInteger(d) || d < 0 || d > 250) throw new Error("the game stalled or the log is damaged");
+      		t += d;
+      		replaySimNow = base + t;
+      		if (frame) {frames++; simulateFrame(replaySimNow);}
+      		else if (e[1] == "d") window.onkeydown(event(e[2]));
+      		else if (e[1] == "u") window.onkeyup(event(e[2]));
+      		else release();
+      	}
+      	if (!over || !run) throw new Error("the run never finished");
+      	if (frames * 50 < t) throw new Error("too few frames");
+      	if (board.mode != "lightning" && !run.done) throw new Error("the goal was not reached");
+      	return {score: board.mode == "attack" ? p.sent : Math.floor(runTime()), duration: t};
       }
       netEl.addEventListener("click", ev => {
       	const b = ev.target.closest && ev.target.closest("button[data-a]");
@@ -5436,6 +5749,10 @@ let frameId = 0;
       	else if (ev.target.id == "nserver") NET.server = ev.target.value;
       });
       netEl.addEventListener("keydown", ev => {
+      	if (NET.view == "name") {
+      		if (ev.key == "Enter" && ev.target.tagName == "INPUT") {ev.preventDefault(); netAction("name-save");}
+      		return;
+      	}
       	if (ev.key == "Enter" && ev.target.tagName == "INPUT") {
       		ev.preventDefault();
       		const srv = document.getElementById("nserver");
@@ -5487,7 +5804,7 @@ let frameId = 0;
       	Object.assign(setup.pieces, NET.prev.pieces);
       	NET.prev = null;
       }
-      function netBegin(m) { // the host started a round: count down, then everybody starts together
+      function netBegin(m) {ranked = null; ticketSeq++; // the host started a round: count down, then everybody starts together
       	if (!Array.isArray(m.players)) return;
       	netApplySettings(m.settings);
       	NET.seed = m.seed >>> 0;
@@ -5525,9 +5842,9 @@ let frameId = 0;
       	setgames([{name: me.name, pid: me.id}, ...list.filter(x => x.id != NET.id).map(x => ({name: x.name, pid: x.id, remote: true})), ...bots.map(cpuDef)]);
       }
       function netEncCell(c) {return !c ? "." : c.name == "garbage" ? "g" : (NETC[c.name] || "O") + (c.sx / 20) + (c.sy / 20) + c.rot;}
-      function netDecBoard(s) {
+      function netDecBoard(s, count=bh) {
       	const rs = String(s).split(",");
-      	if (rs.length != bh) return null;
+      	if (rs.length != count) return null;
       	const out = [];
       	for (const r of rs) {
       		const row = [];
@@ -5561,6 +5878,8 @@ let frameId = 0;
       	m.cb = g.combo; m.sg = g.surge; m.sn = g.sent; m.b2 = g.b2b; m.gt = g.got; m.bi = g.b2bIn; m.pl = g.placed;
       	m.bt = g.bolt ? [Math.round(now - g.bolt.at), g.bolt.need, Math.max(0, g.sent - g.bolt.base)] : 0;
       	m.ai = !g.dead && setup.target != "high" && gs.filter(o => !o.dead).length > 2 ? ((targetsOf(g)[0] || {}).pid || "") : "";
+      	m.fa = g.faults;
+      	if (g.spill.length) m.sp = g.spill.map(r => r.map(netEncCell).join("")).join(",");
       	if (g.dead) m.d = 1;
       	return m;
       }
@@ -5617,6 +5936,8 @@ let frameId = 0;
       		g.lastPlaceAt = now;
       	}
       	if (typeof m.b == "string") {const b = netDecBoard(m.b); if (b) g.board = b;}
+      	if (typeof m.sp == "string") {const n = m.sp.split(",").length, rows = n <= SPILL_MAX && netDecBoard(m.sp, n); if (rows) g.spill = rows;}
+      	if (Number.isFinite(m.fa)) g.faults = Math.max(0, m.fa);
       	const k = m.c;
       	if (k && pieces[k.n]) {
       		const matrix = String(k.m).split(",").map(r => [...r].map(Number));
@@ -5773,6 +6094,8 @@ let frameId = 0;
 			bagt(bagc);
 		} else if (row.type == "replay" && (key == "Enter" || key == " ")) {
 			openLibrary();
+		} else if (row.type == "lb" && (key == "Enter" || key == " ")) {
+			lbOpen(setup.solo);
 		} else if (row.type == "titles" && (key == "Enter" || key == " ")) {
 			screen = "titles"; tsel = 0;
 		} else if (row.type == "controls" && (key == "Enter" || key == " ")) {
@@ -5844,8 +6167,11 @@ let frameId = 0;
 	if (p.ai || p.dead || over) return;
 	const act = actionof(event.key);
 	if (["left", "right", "soft", "hard", "cw", "ccw", "flip", "morph", "hold"].includes(act)) replayEvent("down", event.key, event.shiftKey);
+	const live = ranked && ranked.live && !over;
+	if (live) logInput("d", ["left", "right", "soft", "hard", "cw", "ccw", "flip", "morph", "hold"].includes(act) ? act : "");
 	const now = gameNow();
 	inputstep(now); // catch up on held movement first, so it never lags a frame behind
+	countInput(p, act);
 	if (act == "left") dirpress(-1, now);
 	else if (act == "right") dirpress(1, now);
 	else if (act == "soft") softpress();
@@ -5856,17 +6182,21 @@ let frameId = 0;
 	else if (act == "morph") morph(p);
 	else if (act == "hold" && p.hold) swap(p);
 	if (!p.dead) inputstep(gameNow()); // fresh time, so a 0F DCD does not delay it; held keys act at once on a new, rotated or held piece
+	if (live) replaySimNow = null;
 };
       window.onkeyup = (event) => {
 		if (!event.isReplayEvent && event.target && /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(event.target.tagName)) return;
       	delete pres[event.key];
       	const act = actionof(event.key);
 		if (["left", "right", "soft"].includes(act)) replayEvent("up", event.key, event.shiftKey);
+		const live = ranked && ranked.live && screen == "play" && !over;
+		if (live) logInput("u", ["left", "right", "soft", "hard", "cw", "ccw", "flip", "morph", "hold"].includes(act) ? act : "");
       	const now = gameNow();
       	if (screen == "play" && !over && !expl && p && !p.ai && !p.dead) inputstep(now);
       	if (act == "left") drelease(-1, now);
       	else if (act == "right") drelease(1, now);
       	else if (act == "soft") inp.soft = false;
+		if (live) replaySimNow = null;
       };
       function release() { // clear stuck keys when focus is lost
 		if (replayRecording && !replayPlayback && screen == "play" && !over) {
@@ -5874,6 +6204,7 @@ let frameId = 0;
 		}
       	pres = {};
       	inp = newinp();
+		if (ranked && ranked.live && screen == "play" && !over) {logInput("x", ""); replaySimNow = null;}
       }
       window.addEventListener("blur", release);
       document.addEventListener("visibilitychange", () => {if (document.hidden) release();});
